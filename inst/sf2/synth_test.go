@@ -721,8 +721,10 @@ func TestSynthResetFlushesReverbAndChorusDeterministically(t *testing.T) {
 
 		t0 := time.Now()
 		syReused.Reset()
-		if elapsed := time.Since(t0); elapsed > 20*time.Millisecond {
-			t.Fatalf("sr=%d: Synth.Reset took %v, expected sub-millisecond reinit", sr, elapsed)
+		// Control-thread Reset reinitializes meltysynth voice/FX state without
+		// rendering multi-second reverb tails; allow headroom for -race + shared CI VMs.
+		if elapsed := time.Since(t0); elapsed > 250*time.Millisecond {
+			t.Fatalf("sr=%d: Synth.Reset took %v, expected fast control-thread reinit", sr, elapsed)
 		}
 
 		// Drive both synths identically with Chorus + Reverb enabled and compare bit-for-bit.

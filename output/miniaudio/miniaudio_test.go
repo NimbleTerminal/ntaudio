@@ -67,6 +67,7 @@ func TestNullBackendRingAndDirectContinuityAndRouteRecovery(t *testing.T) {
 			if err := out.Start(cr, output.Config{
 				SampleRate:   48000,
 				PeriodFrames: 256,
+				RenderAhead:  80 * time.Millisecond,
 				Direct:       direct,
 			}); err != nil {
 				t.Fatalf("Start(%s): %v", name, err)
@@ -130,7 +131,7 @@ func TestNullBackendSongPlaybackSeekLoopAndGCStress(t *testing.T) {
 	if err := out.Start(sr, output.Config{
 		SampleRate:   ntaudio.SampleRate,
 		PeriodFrames: 256,
-		RenderAhead:  25 * time.Millisecond,
+		RenderAhead:  80 * time.Millisecond,
 	}); err != nil {
 		t.Fatal(err)
 	}

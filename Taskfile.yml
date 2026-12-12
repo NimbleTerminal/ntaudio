@@ -140,9 +140,9 @@ tasks:
       - CGO_ENABLED=0 go test -mod=readonly ./...
 
   test-race:
-    desc: Run unit tests with Go race detector
+    desc: Run unit tests with Go race detector (sequential across packages to avoid real-time audio callback contention)
     cmds:
-      - go test -mod=readonly -race ./...
+      - go test -mod=readonly -p 1 -race ./...
 
   test-wasm:
     desc: Run core, ntaudio-wasm, MIDI, OSC, sequencer, synth, PCM, engine, scene, piano-scene, offline, and WebAudio tests under GOOS=js GOARCH=wasm
