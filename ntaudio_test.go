@@ -4,8 +4,13 @@
 package ntaudio
 
 import (
+	"go/parser"
+	"go/token"
 	"math"
+	"os"
+	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -275,5 +280,121 @@ func TestStoredTransportRateAndPositionEval(t *testing.T) {
 		if got := snap.PositionAtFrame(48000); got != tc.wantPos {
 			t.Errorf("PositionAtFrame(48000) at stored rate %v = %v, want %v", tc.rate, got, tc.wantPos)
 		}
+	}
+}
+
+func TestCorePackagesDomainIsolationAndModuleConsistency(t *testing.T) {
+	coreDirs := []string{
+		".",
+		"midi",
+		"osc",
+		"osc/udp",
+		"osc/ws",
+		"seq",
+		"inst",
+		"inst/sf2",
+		"source/pcm",
+		"source/mediabox",
+		"input",
+		"engine",
+		"engine/spatial",
+		"scene",
+		"internal/ring",
+	}
+	fset := token.NewFileSet()
+	for _, dir := range coreDirs {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatalf("ReadDir(%q): %v", dir, err)
+		}
+		for _, ent := range entries {
+			if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".go") || strings.HasSuffix(ent.Name(), "_test.go") {
+				continue
+			}
+			full := filepath.Join(dir, ent.Name())
+			f, err := parser.ParseFile(fset, full, nil, parser.ImportsOnly)
+			if err != nil {
+				t.Fatalf("ParseFile(%q): %v", full, err)
+			}
+			for _, imp := range f.Imports {
+				p := strings.Trim(imp.Path.Value, `"`)
+				isNtMediaboxWire := p == "nimbleterminal.dev/ntmediabox/pkg/mediabox"
+				if p == "C" ||
+					p == "unsafe" ||
+					p == "nimbleterminal.dev/ntaudio/output" ||
+					strings.Contains(p, "/output/") ||
+					strings.Contains(p, "/input/") ||
+					strings.Contains(p, "/midi/rtmidi") ||
+					strings.Contains(p, "/midi/webmidi") ||
+					strings.Contains(p, "booba") ||
+					strings.Contains(p, "nt3d") ||
+					strings.Contains(p, "nebula") ||
+					strings.Contains(p, "ntconfine") ||
+					(strings.Contains(p, "ntmediabox") && !isNtMediaboxWire) {
+					t.Fatalf("core file %s imports forbidden package %q", full, p)
+				}
+			}
+		}
+	}
+
+	// Output packages must never import core input or input/* capture backends:
+	outputDirs := []string{
+		"output",
+		"output/offline",
+		"output/miniaudio",
+		"output/apple",
+		"output/webaudio",
+		"output/internal/pump",
+	}
+	for _, dir := range outputDirs {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatalf("ReadDir(%q): %v", dir, err)
+		}
+		for _, ent := range entries {
+			if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".go") || strings.HasSuffix(ent.Name(), "_test.go") {
+				continue
+			}
+			full := filepath.Join(dir, ent.Name())
+			f, err := parser.ParseFile(fset, full, nil, parser.ImportsOnly)
+			if err != nil {
+				t.Fatalf("ParseFile(%q): %v", full, err)
+			}
+			for _, imp := range f.Imports {
+				p := strings.Trim(imp.Path.Value, `"`)
+				if p == "nimbleterminal.dev/ntaudio/input" || strings.Contains(p, "/input/") {
+					t.Fatalf("output file %s imports capture package %q", full, p)
+				}
+			}
+		}
+	}
+
+	// Root go.mod and examples/demos/go.mod must stay on the same Go toolchain directive:
+	extractGoDirective := func(path string) string {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("ReadFile(%q): %v", path, err)
+		}
+		for _, line := range strings.Split(string(b), "\n") {
+			line = strings.TrimSpace(line)
+			if strings.HasPrefix(line, "go ") {
+				return strings.TrimSpace(strings.TrimPrefix(line, "go "))
+			}
+		}
+		t.Fatalf("missing go directive in %s", path)
+		return ""
+	}
+	rootGo := extractGoDirective("go.mod")
+	demosGo := extractGoDirective(filepath.Join("examples", "demos", "go.mod"))
+	if rootGo != demosGo {
+		t.Fatalf("go.mod version mismatch: root=%q vs examples/demos=%q", rootGo, demosGo)
+	}
+
+	licBytes, err := os.ReadFile("LICENSE")
+	if err != nil {
+		t.Fatalf("missing root LICENSE file: %v", err)
+	}
+	if !strings.Contains(string(licBytes), "MIT License") || !strings.Contains(string(licBytes), "Neomantra Corp.") {
+		t.Fatalf("root LICENSE missing expected MIT License / copyright text")
 	}
 }

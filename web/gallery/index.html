@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ntaudio — Demo gallery</title>
+  <link rel="stylesheet" href="gallery.css">
+</head>
+<body>
+  <header class="nav"><a class="brand" href="./">nt<span>audio</span><small>NimbleTerminal</small></a><span><a href="docs/">Guide</a> · <a href="player/">Web Player</a> · <a href="piano/">3D Piano</a> · <a href="https://github.com/NimbleTerminal/ntaudio">Source ↗</a></span></header>
+  <main>
+    <section class="intro"><h1>Audio &amp; synthesis demos</h1><p class="lede">Zero-allocation Go synthesis, lookahead sequencing, 3D spatial mixing, and live-swappable PCM &amp; synth graphs — running in BoobaTerminal + WebAudio.</p></section>
+    <section class="demos" aria-label="Choose a demo">
+      <article class="card">
+        <a class="preview" href="sequencer/" aria-label="Open lookahead sequencer demo"><img src="assets/sequencer.svg" alt="Dual lookahead and audible transport timeline above a glowing 3-octave keyboard and stereo level meters" width="960" height="640"><span class="number">01 / SEQUENCER &amp; TRANSPORT</span></a>
+        <div class="card-body"><h2><a href="sequencer/">Lookahead sequencer <span>↗</span></a></h2><p>Sample-accurate SMF sequencing with a 100 ms lookahead horizon, controller &amp; sustain chase on seek/resume, cached loop wraps, rate clamping, and audible-time visual key taps.</p><div class="card-bottom"><a class="launch" href="sequencer/">Launch sequencer →</a><a class="source" href="https://github.com/NimbleTerminal/ntaudio/blob/main/examples/demos/internal/demo/sequencer.go">Source</a></div></div>
+      </article>
+
+      <article class="card">
+        <a class="preview" href="spatial/" aria-label="Open 3D spatial mixer demo"><img src="assets/spatial.svg" alt="Top-down ENU room radar with three orbiting audio emitters around a directional listener cone" width="960" height="640"><span class="number">02 / SPATIAL MIXER &amp; SCENE</span></a>
+        <div class="card-body"><h2><a href="spatial/">3D spatial mixer <span>↗</span></a></h2><p>Three independent instrument stems orbiting in right-handed ENU coordinates around a steerable listener. Turn your head or walk through the room to hear equal-power azimuth and distance attenuation.</p><div class="card-bottom"><a class="launch" href="spatial/">Enter the room →</a><a class="source" href="https://github.com/NimbleTerminal/ntaudio/blob/main/examples/demos/internal/demo/spatial.go">Source</a></div></div>
+      </article>
+
+      <article class="card">
+        <a class="preview" href="mixer/" aria-label="Open live graph and PCM mixer demo"><img src="assets/mixer.svg" alt="Live engine graph connecting SequencerDriver multi-synth fan-out and a 44.1 kHz to 48 kHz Hermite-resampled PCM bed into submix and master buses" width="960" height="640"><span class="number">03 / LIVE GRAPH &amp; PCM MIXER</span></a>
+        <div class="card-body"><h2><a href="mixer/">Live graph &amp; PCM mixer <span>↗</span></a></h2><p>Atomic <code>Engine.SwapGraph</code> topology swaps preserving live multi-synth fan-out voices alongside a 44.1 kHz → 48 kHz Hermite-resampled PCM stream with PTS tracking and drift hold.</p><div class="card-bottom"><a class="launch" href="mixer/">Mix live →</a><a class="source" href="https://github.com/NimbleTerminal/ntaudio/blob/main/examples/demos/internal/demo/mixer.go">Source</a></div></div>
+      </article>
+
+      <article class="card">
+        <a class="preview" href="synth/" aria-label="Open SoundFont synth lab demo"><img src="assets/synth.svg" alt="Interactive chromatic keyboard with Sustain CC64, Sostenuto CC66, and Soft CC67 pedal indicators" width="960" height="640"><span class="number">04 / SOUNDFONT SYNTH &amp; PEDALS</span></a>
+        <div class="card-body"><h2><a href="synth/">Polyphonic synth lab <span>↗</span></a></h2><p>Playable SoundFont 2 synthesizer with Sustain (CC64), true Sostenuto chord latching (CC66), Soft / Una Corda scaling (CC67), 14-bit pitch bend, and sample-accurate arpeggio bursts.</p><div class="card-bottom"><a class="launch" href="synth/">Play the synth →</a><a class="source" href="https://github.com/NimbleTerminal/ntaudio/blob/main/examples/demos/internal/demo/synth.go">Source</a></div></div>
+      </article>
+
+      <article class="card">
+        <a class="preview" href="mic/" aria-label="Open microphone and input lab demo"><img src="assets/mic.svg" alt="Live oscilloscope waveform, PipeToPCM flow into a 3D spatial emitter, and dBFS input/output meters" width="960" height="640"><span class="number">05 / MICROPHONE &amp; INPUT LAB</span></a>
+        <div class="card-body"><h2><a href="mic/">Microphone &amp; input lab <span>↗</span></a></h2><p>Starts on a zero-prompt synthetic formant voice and switches live to hardware microphone capture (<code>input/webaudio</code> / <code>input/miniaudio</code>) with oscilloscope tap, 3D ENU orbit, and immediate indicator release on pause.</p><div class="card-bottom"><a class="launch" href="mic/">Open mic lab →</a><a class="source" href="https://github.com/NimbleTerminal/ntaudio/blob/main/examples/demos/internal/demo/mic.go">Source</a></div></div>
+      </article>
+
+      <article class="card">
+        <a class="preview" href="player/" aria-label="Open standalone Web Worker player"><img src="assets/player.svg" alt="Web Worker + AudioWorklet player dashboard with SharedArrayBuffer badge, waveform meters, and 88-key canvas" width="960" height="640"><span class="number">06 / WEB WORKER ESM</span></a>
+        <div class="card-body"><h2><a href="player/">Web Worker player <span>↗</span></a></h2><p>Standalone TypeScript ESM host (<code>createNtAudio</code>) running <code>ntaudio.wasm</code> in a dedicated Web Worker with local <code>.sf2</code> / <code>.mid</code> file loading and automatic SAB / MessagePort selection.</p><div class="card-bottom"><a class="launch" href="player/">Open player →</a><a class="source" href="https://github.com/NimbleTerminal/ntaudio/blob/main/web/player/index.html">Source</a></div></div>
+      </article>
+
+      <article class="card">
+        <a class="preview" href="piano/" aria-label="Open 3D spatial piano scene"><img src="assets/piano.svg" alt="3D perspective 88-key grand piano keyboard with orbiting listener HUD and WebSocket OSC bridge" width="960" height="640"><span class="number">07 / 3D PIANO SCENE</span></a>
+        <div class="card-body"><h2><a href="piano/">3D spatial piano <span>↗</span></a></h2><p>Interactive 88-key + 3-pedal spatial piano acceptance scene with mouse orbit, Shift-drag head yaw, sub-frame visual key sync, and optional WebSocket OSC bridge control.</p><div class="card-bottom"><a class="launch" href="piano/">Orbit the piano →</a><a class="source" href="https://github.com/NimbleTerminal/ntaudio/blob/main/examples/piano-scene/web/index.html">Source</a></div></div>
+      </article>
+    </section>
+
+    <section class="notes">
+      <div><h2>Zero-alloc audio, two browser transports.</h2><p>With <code>COOP</code>/<code>COEP</code> headers (<code>task serve-wasm</code>), WebAudio streams lock-free over <code>SharedArrayBuffer</code>; on static hosts like GitHub Pages, it falls back automatically to a transferred <code>MessagePort</code>.</p></div>
+      <div><h2>Prefer a native terminal?</h2><p>From the repository, run <code>task sequencer</code>, <code>task spatial</code>, <code>task mixer</code>, <code>task synth</code>, or <code>task mic</code> to run the exact same Bubble Tea programs natively over CoreAudio, PipeWire, or ALSA via <code>miniaudio</code>.</p></div>
+    </section>
+  </main>
+  <footer><span>ntaudio · NimbleTerminal</span><span>Zero-alloc synthesis. Sample-accurate time.</span></footer>
+</body>
+</html>

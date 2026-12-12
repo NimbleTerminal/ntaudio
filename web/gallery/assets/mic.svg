@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 640" width="960" height="640">
+  <rect width="960" height="640" fill="#0d1519"/>
+  <!-- Oscilloscope panel -->
+  <rect x="65" y="76" width="830" height="210" rx="12" fill="#142026" stroke="#31434a" stroke-width="2"/>
+  <text x="90" y="110" fill="#a9bdbb" font-family="ui-monospace,monospace" font-size="14">Capture Waveform · input.PipeToPCM → pcm.Source (25 ms jitter + PI drift hold)</text>
+  <line x1="88" y1="186" x2="872" y2="186" stroke="#24353d" stroke-width="1.5" stroke-dasharray="4 4"/>
+  <path d="M 88 186 Q 112 120 136 186 T 184 186 Q 208 98 232 186 T 280 186 Q 304 140 328 186 T 376 186 Q 400 186 424 186 Q 448 112 472 186 T 520 186 Q 544 92 568 186 T 616 186 Q 640 134 664 186 T 712 186 Q 736 186 760 186 Q 784 124 808 186 T 856 186" fill="none" stroke="#7dcfff" stroke-width="3.5"/>
+
+  <!-- Pipeline cards -->
+  <g font-family="ui-monospace,monospace" font-size="15" font-weight="700">
+    <rect x="65" y="324" width="235" height="92" rx="10" fill="#18252b" stroke="#7dcfff" stroke-width="2"/>
+    <text x="85" y="358" fill="#7dcfff">input.Stream</text>
+    <text x="85" y="382" fill="#edf4f1" font-size="13">miniaudio · webaudio · apple</text>
+    <text x="85" y="402" fill="#a9bdbb" font-size="12">Pause() clears OS mic dot</text>
+
+    <rect x="362" y="324" width="235" height="92" rx="10" fill="#18252b" stroke="#f0c674" stroke-width="2"/>
+    <text x="382" y="358" fill="#f0c674">PipeToPCM + Source</text>
+    <text x="382" y="382" fill="#edf4f1" font-size="13">Hermite + PI drift hold</text>
+    <text x="382" y="402" fill="#a9bdbb" font-size="12">0 allocs on Engine.Render</text>
+
+    <rect x="660" y="324" width="235" height="92" rx="10" fill="#18252b" stroke="#b5e5b0" stroke-width="2"/>
+    <text x="680" y="358" fill="#b5e5b0">3D Spatial Emitter</text>
+    <text x="680" y="382" fill="#edf4f1" font-size="13">Engine.SwapGraph + Orbit</text>
+    <text x="680" y="402" fill="#a9bdbb" font-size="12">Peak / RMS dBFS meters</text>
+  </g>
+  <g stroke="#b5e5b0" stroke-width="3.5" fill="none">
+    <path d="M 300 370 L 362 370"/>
+    <path d="M 597 370 L 660 370"/>
+  </g>
+
+  <!-- Level meters -->
+  <rect x="65" y="448" width="830" height="72" rx="10" fill="#142026" stroke="#31434a" stroke-width="2"/>
+  <g font-family="ui-monospace,monospace" font-size="14">
+    <text x="88" y="478" fill="#a9bdbb">MIC IN</text>
+    <rect x="165" y="465" width="520" height="14" rx="4" fill="#1e2e36"/>
+    <rect x="165" y="465" width="390" height="14" rx="4" fill="#b5e5b0"/>
+    <text x="705" y="478" fill="#edf4f1">-6.4 dBFS</text>
+
+    <text x="88" y="504" fill="#a9bdbb">OUT LR</text>
+    <rect x="165" y="491" width="520" height="14" rx="4" fill="#1e2e36"/>
+    <rect x="165" y="491" width="340" height="14" rx="4" fill="#7dcfff"/>
+    <text x="705" y="504" fill="#edf4f1">-8.2 dBFS</text>
+  </g>
+  <text x="65" y="566" fill="#a9bdbb" font-family="ui-monospace,monospace" font-size="16">Opt-in microphone capture · Zero-prompt synthetic fallback · Immediate Pause() release</text>
+</svg>

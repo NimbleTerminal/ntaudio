@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 640" width="960" height="640">
+  <rect width="960" height="640" fill="#0d1519"/>
+  <g transform="translate(310, 330)">
+    <circle r="220" fill="#131f25" stroke="#283940" stroke-width="2"/>
+    <circle r="155" fill="none" stroke="#283940" stroke-dasharray="6 6" stroke-width="1.5"/>
+    <circle r="90" fill="none" stroke="#283940" stroke-dasharray="4 6" stroke-width="1.5"/>
+    <line x1="-220" y1="0" x2="220" y2="0" stroke="#213138"/>
+    <line x1="0" y1="-220" x2="0" y2="220" stroke="#213138"/>
+    <!-- Listener FOV cone -->
+    <polygon points="0,0 -88,-195 88,-195" fill="#b5e5b0" opacity="0.13"/>
+    <circle r="16" fill="#b5e5b0"/>
+    <polygon points="0,-28 -10,-10 10,-10" fill="#b5e5b0"/>
+    <!-- Orbiting emitters -->
+    <g transform="translate(112, -88)">
+      <circle r="22" fill="#7dcfff" opacity="0.22"/>
+      <circle r="13" fill="#7dcfff"/>
+      <text x="20" y="6" fill="#edf4f1" font-family="ui-monospace,monospace" font-size="16" font-weight="700">B · Bass</text>
+    </g>
+    <g transform="translate(-132, -74)">
+      <circle r="22" fill="#f0c674" opacity="0.22"/>
+      <circle r="13" fill="#f0c674"/>
+      <text x="-126" y="-22" fill="#edf4f1" font-family="ui-monospace,monospace" font-size="16" font-weight="700">R · Rhodes</text>
+    </g>
+    <g transform="translate(46, 168)">
+      <circle r="22" fill="#b5e5b0" opacity="0.22"/>
+      <circle r="13" fill="#b5e5b0"/>
+      <text x="20" y="6" fill="#edf4f1" font-family="ui-monospace,monospace" font-size="16" font-weight="700">P · Pad</text>
+    </g>
+  </g>
+  <!-- Telemetry card -->
+  <rect x="575" y="138" width="320" height="380" rx="12" fill="#152127" stroke="#31434a" stroke-width="2"/>
+  <text x="602" y="182" fill="#edf4f1" font-family="ui-monospace,monospace" font-size="18" font-weight="700">ENU Spatial Stage</text>
+  <text x="602" y="226" fill="#7dcfff" font-family="ui-monospace,monospace" font-size="16">[1] Bass     2.6m  +38°</text>
+  <text x="602" y="262" fill="#f0c674" font-family="ui-monospace,monospace" font-size="16">[2] Rhodes   3.4m  -61°</text>
+  <text x="602" y="298" fill="#b5e5b0" font-family="ui-monospace,monospace" font-size="16">[3] Choir    4.0m +165°</text>
+  <text x="602" y="354" fill="#a9bdbb" font-family="ui-monospace,monospace" font-size="15">Equal-power L/R pan</text>
+  <rect x="602" y="374" width="260" height="16" rx="4" fill="#0d1519"/>
+  <rect x="602" y="374" width="196" height="16" rx="4" fill="#b5e5b0"/>
+  <rect x="602" y="402" width="260" height="16" rx="4" fill="#0d1519"/>
+  <rect x="602" y="402" width="224" height="16" rx="4" fill="#7dcfff"/>
+  <text x="602" y="468" fill="#a9bdbb" font-family="ui-monospace,monospace" font-size="14">Yaw: 0° · RefDist: 1.5m</text>
+</svg>

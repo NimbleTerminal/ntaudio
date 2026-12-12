@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 640" width="960" height="640">
+  <rect width="960" height="640" fill="#0d1519"/>
+  <rect x="68" y="96" width="824" height="476" rx="14" fill="#152127" stroke="#31434a" stroke-width="2"/>
+  <!-- Pedal pills -->
+  <g transform="translate(108, 134)" font-family="ui-monospace,monospace" font-size="16" font-weight="700">
+    <rect x="0" y="0" width="220" height="42" rx="8" fill="#1c332d" stroke="#b5e5b0" stroke-width="2"/>
+    <text x="22" y="27" fill="#b5e5b0">CC64 Sustain: ON</text>
+    <rect x="246" y="0" width="236" height="42" rx="8" fill="#182a34" stroke="#7dcfff" stroke-width="2"/>
+    <text x="266" y="27" fill="#7dcfff">CC66 Sostenuto: ON</text>
+    <rect x="508" y="0" width="214" height="42" rx="8" fill="#121c21" stroke="#31434a" stroke-width="2"/>
+    <text x="534" y="27" fill="#a9bdbb">CC67 Soft: off</text>
+  </g>
+  <!-- Big playable keyboard -->
+  <g transform="translate(108, 212)">
+    <rect width="744" height="236" rx="10" fill="#0d1519" stroke="#31434a"/>
+    <g transform="translate(22, 20)">
+      <rect x="0" y="0" width="64" height="196" rx="5" fill="#b5e5b0"/>
+      <rect x="70" y="0" width="64" height="196" rx="5" fill="#d7e3e0"/>
+      <rect x="140" y="0" width="64" height="196" rx="5" fill="#b5e5b0"/>
+      <rect x="210" y="0" width="64" height="196" rx="5" fill="#d7e3e0"/>
+      <rect x="280" y="0" width="64" height="196" rx="5" fill="#b5e5b0"/>
+      <rect x="350" y="0" width="64" height="196" rx="5" fill="#d7e3e0"/>
+      <rect x="420" y="0" width="64" height="196" rx="5" fill="#b5e5b0"/>
+      <rect x="490" y="0" width="64" height="196" rx="5" fill="#d7e3e0"/>
+      <rect x="560" y="0" width="64" height="196" rx="5" fill="#7dcfff"/>
+      <rect x="630" y="0" width="64" height="196" rx="5" fill="#d7e3e0"/>
+      <!-- Black keys -->
+      <rect x="46" y="0" width="42" height="118" rx="4" fill="#141e23"/>
+      <rect x="116" y="0" width="42" height="118" rx="4" fill="#141e23"/>
+      <rect x="256" y="0" width="42" height="118" rx="4" fill="#7dcfff"/>
+      <rect x="326" y="0" width="42" height="118" rx="4" fill="#141e23"/>
+      <rect x="396" y="0" width="42" height="118" rx="4" fill="#141e23"/>
+      <rect x="536" y="0" width="42" height="118" rx="4" fill="#141e23"/>
+      <rect x="606" y="0" width="42" height="118" rx="4" fill="#141e23"/>
+    </g>
+  </g>
+  <text x="108" y="508" fill="#edf4f1" font-family="ui-monospace,monospace" font-size="18">Voicing → Cmaj9 [48 55 59 64 74] · 256-voice SF2 + Soft Limiter</text>
+</svg>

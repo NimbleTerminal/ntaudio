@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 640" width="960" height="640">
+  <rect width="960" height="640" fill="#0c1017"/>
+  <!-- Perspective stage grid -->
+  <g stroke="#1e293b" stroke-width="2">
+    <line x1="120" y1="540" x2="360" y2="220"/>
+    <line x1="300" y1="540" x2="420" y2="220"/>
+    <line x1="480" y1="540" x2="480" y2="220"/>
+    <line x1="660" y1="540" x2="540" y2="220"/>
+    <line x1="840" y1="540" x2="600" y2="220"/>
+    <line x1="180" y1="300" x2="780" y2="300"/>
+    <line x1="140" y1="400" x2="820" y2="400"/>
+    <line x1="90" y1="520" x2="870" y2="520"/>
+  </g>
+  <!-- 3D perspective piano deck -->
+  <polygon points="180,430 780,430 700,290 260,290" fill="#1e293b" stroke="#475569" stroke-width="2.5"/>
+  <polygon points="200,415 760,415 700,325 260,325" fill="#e2e8f0"/>
+  <polygon points="340,415 375,415 362,325 334,325" fill="#38bdf8"/>
+  <polygon points="465,415 500,415 492,325 464,325" fill="#38bdf8"/>
+  <polygon points="590,415 625,415 612,325 584,325" fill="#b5e5b0"/>
+  <!-- Orbit arc -->
+  <ellipse cx="480" cy="380" rx="340" ry="130" fill="none" stroke="#b5e5b0" stroke-dasharray="8 8" stroke-width="2"/>
+  <circle cx="775" cy="445" r="14" fill="#b5e5b0"/>
+  <text x="615" y="492" fill="#b5e5b0" font-family="ui-monospace,monospace" font-size="16" font-weight="700">Listener Orbit + OSC Bridge</text>
+</svg>
