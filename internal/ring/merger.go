@@ -15,13 +15,17 @@ import (
 const DefaultMergerHeapCap = 4096
 
 type scheduledEvent struct {
-	ev  ntaudio.Event
-	seq uint64
+	ev        ntaudio.Event
+	origFrame uint64
+	seq       uint64
 }
 
 func eventBefore(a, b scheduledEvent) bool {
 	if a.ev.Frame != b.ev.Frame {
 		return a.ev.Frame < b.ev.Frame
+	}
+	if a.origFrame != b.origFrame {
+		return a.origFrame < b.origFrame
 	}
 	return a.seq < b.seq
 }
@@ -167,28 +171,80 @@ func (m *EventMerger) PopBefore(limitFrame uint64) (ntaudio.Event, bool) {
 	return top, true
 }
 
+// RebaseBefore polls attached rings and clamps any queued event with
+// Frame < minFrame up to minFrame in-place while preserving original
+// (origFrame, seq) ordering. Must be called only on the render owner thread.
+func (m *EventMerger) RebaseBefore(minFrame uint64) {
+	m.Poll()
+	if len(m.heap) == 0 || m.heap[0].ev.Frame >= minFrame {
+		return
+	}
+	changed := false
+	for i := range m.heap {
+		if m.heap[i].ev.Frame < minFrame {
+			m.heap[i].ev.Frame = minFrame
+			changed = true
+		}
+	}
+	if changed {
+		m.heapify()
+	}
+}
+
+// DropNoteOnsBeforeUpToSeq polls attached rings and removes any NoteOn event
+// (velocity > 0) whose original scheduled frame is < minFrame and whose arrival
+// sequence number is <= maxSeq, preserving future-scheduled NoteOns
+// (origFrame >= minFrame), all NoteOffs, controllers, program changes, and
+// newer NoteOns in-place. Must be called only on the render owner thread.
+func (m *EventMerger) DropNoteOnsBeforeUpToSeq(minFrame, maxSeq uint64) {
+	if maxSeq == 0 {
+		return
+	}
+	m.Poll()
+	w := 0
+	for i := range m.heap {
+		item := m.heap[i]
+		if item.seq <= maxSeq && item.origFrame < minFrame && item.ev.Kind == ntaudio.EventNoteOn && (item.ev.B&0x7F) > 0 {
+			continue
+		}
+		m.heap[w] = item
+		w++
+	}
+	if w == len(m.heap) {
+		return
+	}
+	clear(m.heap[w:])
+	m.heap = m.heap[:w]
+	m.heapify()
+}
+
+func (m *EventMerger) heapify() {
+	for i := len(m.heap)/2 - 1; i >= 0; i-- {
+		m.siftDown(i)
+	}
+}
+
 // Reset clears the merger heap and drains all attached SPSC rings from the
 // consumer side before starting a new render session (safe even if live
 // producers such as OSC or MIDI callbacks are concurrently calling TryPush).
 func (m *EventMerger) Reset() {
 	clear(m.heap)
 	m.heap = m.heap[:0]
-	m.nextSeq = 0
 	m.drops.Store(0)
 	if ptr := m.producers.Load(); ptr != nil {
 		for _, r := range *ptr {
-			r.Drain()
+			m.nextSeq += uint64(r.Drain())
 		}
 	}
 }
 
 func (m *EventMerger) pushHeap(ev ntaudio.Event) {
+	m.nextSeq++
 	if len(m.heap) >= cap(m.heap) {
 		m.drops.Add(1)
 		return
 	}
-	m.nextSeq++
-	item := scheduledEvent{ev: ev, seq: m.nextSeq}
+	item := scheduledEvent{ev: ev, origFrame: ev.Frame, seq: m.nextSeq}
 	idx := len(m.heap)
 	m.heap = append(m.heap, item)
 	for idx > 0 {

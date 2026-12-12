@@ -114,8 +114,8 @@ func BuildStudioSoundFont() []byte {
 	binary.LittleEndian.PutUint16(inst[termI+20:termI+22], uint16(len(instNames)))
 	writeSubchunk(&pdtaBody, "inst", inst)
 
-	// ibag: (3 + 1 terminal) * 4 bytes (4 generators per instrument zone)
-	const gensPerInst = 4
+	// ibag: (3 + 1 terminal) * 4 bytes (6 generators per instrument zone)
+	const gensPerInst = 6
 	ibag := make([]byte, (len(instNames)+1)*4)
 	for i := 0; i <= len(instNames); i++ {
 		binary.LittleEndian.PutUint16(ibag[i*4:i*4+2], uint16(i*gensPerInst))
@@ -125,21 +125,30 @@ func BuildStudioSoundFont() []byte {
 	// imod: 1 * 10 bytes
 	writeSubchunk(&pdtaBody, "imod", make([]byte, 10))
 
-	// igen: (3*4 + 1 terminal) * 4 bytes
-	// AttackVolEnv = 34, ReleaseVolEnv = 38, SampleModes = 54, SampleID = 53
+	// igen: (3*6 + 1 terminal) * 4 bytes
+	// AttackVolEnv = 34, DecayVolEnv = 36, SustainVolEnv = 37 (centibels of attenuation),
+	// ReleaseVolEnv = 38, SampleModes = 54, SampleID = 53.
+	// Natural struck-string / tine decay prevents eighth-note melodies under CC64 sustain
+	// from stacking at 0 dB organ volume into tone clusters.
 	attacks := []int16{-9600, -9600, -2800}
-	releases := []int16{-1200, -900, -400}
+	decays := []int16{700, 500, 600}
+	sustains := []int16{340, 300, 140}
+	releases := []int16{-1200, -1100, -800}
 	igen := make([]byte, (len(instNames)*gensPerInst+1)*4)
 	for i := range instNames {
 		base := i * gensPerInst * 4
 		binary.LittleEndian.PutUint16(igen[base+0:base+2], 34)
 		binary.LittleEndian.PutUint16(igen[base+2:base+4], uint16(attacks[i]))
-		binary.LittleEndian.PutUint16(igen[base+4:base+6], 38)
-		binary.LittleEndian.PutUint16(igen[base+6:base+8], uint16(releases[i]))
-		binary.LittleEndian.PutUint16(igen[base+8:base+10], 54)
-		binary.LittleEndian.PutUint16(igen[base+10:base+12], 1)
-		binary.LittleEndian.PutUint16(igen[base+12:base+14], 53)
-		binary.LittleEndian.PutUint16(igen[base+14:base+16], uint16(i))
+		binary.LittleEndian.PutUint16(igen[base+4:base+6], 36)
+		binary.LittleEndian.PutUint16(igen[base+6:base+8], uint16(decays[i]))
+		binary.LittleEndian.PutUint16(igen[base+8:base+10], 37)
+		binary.LittleEndian.PutUint16(igen[base+10:base+12], uint16(sustains[i]))
+		binary.LittleEndian.PutUint16(igen[base+12:base+14], 38)
+		binary.LittleEndian.PutUint16(igen[base+14:base+16], uint16(releases[i]))
+		binary.LittleEndian.PutUint16(igen[base+16:base+18], 54)
+		binary.LittleEndian.PutUint16(igen[base+18:base+20], 1)
+		binary.LittleEndian.PutUint16(igen[base+20:base+22], 53)
+		binary.LittleEndian.PutUint16(igen[base+22:base+24], uint16(i))
 	}
 	writeSubchunk(&pdtaBody, "igen", igen)
 
@@ -156,7 +165,8 @@ func BuildStudioSoundFont() []byte {
 		binary.LittleEndian.PutUint32(shdr[off+32:off+36], start+cycle*21)
 		binary.LittleEndian.PutUint32(shdr[off+36:off+40], 48000)
 		shdr[off+40] = 60
-		shdr[off+41] = 0
+		// +5 cents tunes 48000/184 (260.870 Hz) to 12-TET C4 = 261.626 Hz (A4 = 440 Hz).
+		shdr[off+41] = 5
 		binary.LittleEndian.PutUint16(shdr[off+42:off+44], 0)
 		binary.LittleEndian.PutUint16(shdr[off+44:off+46], 1)
 	}
@@ -203,11 +213,7 @@ func BuildStudioSongSMF() []byte {
 	var tr smf.Track
 	tr.Add(0, smf.MetaTempo(120.0))
 
-	for bIdx, bar := range bars {
-		// Lift and re-engage sustain pedal cleanly at the barline
-		if bIdx > 0 {
-			tr.Add(0, smf.Message{0xB0, ntaudio.CCSustainPedal, 0})
-		}
+	for _, bar := range bars {
 		tr.Add(0, smf.Message{0xB0, 1, bar.cc1})
 		tr.Add(0, smf.Message{0xB0, ntaudio.CCSustainPedal, 127})
 
@@ -219,17 +225,30 @@ func BuildStudioSongSMF() []byte {
 
 		// Eight eighth-note melody steps (240 ticks each = 1920 ticks = 4 beats)
 		for step, note := range bar.melody {
-			vel := uint8(82 + (step%4)*8)
+			if step == 4 {
+				// Re-engage damper on beat 3 after step 3's 20-tick (~20.8 ms, ~15 synth blocks)
+				// lift cleared beats 1-2 passing tones while physically held bass + chord ring on.
+				tr.Add(0, smf.Message{0xB0, ntaudio.CCSustainPedal, 127})
+			}
+			vel := uint8(76 + (step%4)*6)
 			tr.Add(0, smf.Message{0x90, note, vel})
 			tr.Add(210, smf.Message{0x90, note, 0})
-			if step == 7 {
-				// Release chord & bass just before next barline
-				tr.Add(20, smf.Message{0x90, bar.bass, 0})
+			switch step {
+			case 3:
+				// Lift damper 20 ticks (~1,000 frames @ 48 kHz) before beat 3 so meltysynth
+				// processes multiple 64-frame blocks with CC64=0 before step 4 re-presses it.
+				tr.Add(10, smf.Message{0xB0, ntaudio.CCSustainPedal, 0})
+				tr.Add(20, smf.Message{0xB0, 1, bar.cc1})
+			case 7:
+				// Release chord, bass, and damper 24 ticks (~1,200 frames @ 48 kHz) before
+				// the next barline (and loop wrap) so voices release cleanly across bars.
+				tr.Add(4, smf.Message{0x90, bar.bass, 0})
 				for _, k := range bar.chord {
 					tr.Add(0, smf.Message{0x90, k, 0})
 				}
-				tr.Add(10, smf.Message{0xB0, ntaudio.CCSustainPedal, 0})
-			} else {
+				tr.Add(2, smf.Message{0xB0, ntaudio.CCSustainPedal, 0})
+				tr.Add(24, smf.Message{0xB0, 1, bar.cc1})
+			default:
 				tr.Add(30, smf.Message{0xB0, 1, bar.cc1})
 			}
 		}

@@ -14,10 +14,14 @@ import (
 	"charm.land/lipgloss/v2"
 	"nimbleterminal.dev/booba/actions/bubblehelp"
 	"nimbleterminal.dev/ntaudio"
+	"nimbleterminal.dev/ntaudio/engine"
 	"nimbleterminal.dev/ntaudio/examples/demos/internal/audiokit"
 	"nimbleterminal.dev/ntaudio/input"
 	"nimbleterminal.dev/ntaudio/inst/sf2"
+	"nimbleterminal.dev/ntaudio/internal/ring"
 	"nimbleterminal.dev/ntaudio/midi"
+	"nimbleterminal.dev/ntaudio/seq"
+	"nimbleterminal.dev/ntaudio/source/pcm"
 )
 
 type testKeyMap struct{ b []key.Binding }
@@ -305,5 +309,403 @@ func TestMicViewConstantPanelDimensions(t *testing.T) {
 			}
 		}
 		_ = m.Close()
+	}
+}
+
+func TestMixerHeadroomDecayTuningAndNoStuckVoices(t *testing.T) {
+	font, err := sf2.ParseSoundFont(audiokit.BuildStudioSoundFont())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Verify Studio SF2 Grand (prog 0) decays naturally even while CC64=127 is held,
+	// instead of sustaining at 0 dB organ volume across the bar.
+	dryCfg := sf2.DefaultSynthConfig()
+	dryCfg.EnableReverbAndChorus = false
+	syCheck, err := sf2.NewSynth(font, dryCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	syCheck.Handle(ntaudio.CCEvent(0, 0, 0, ntaudio.CCSustainPedal, 127))
+	syCheck.Handle(ntaudio.NoteOnEvent(0, 0, 0, 60, 100))
+	syCheck.Handle(ntaudio.NoteOffEvent(0, 0, 0, 60, 0))
+
+	atkL, atkR := make([]float32, 2400), make([]float32, 2400) // first 50 ms
+	syCheck.Render(atkL, atkR)
+	var atkPeak float32
+	for _, v := range atkL {
+		if a := float32(math.Abs(float64(v))); a > atkPeak {
+			atkPeak = a
+		}
+	}
+	drainL, drainR := make([]float32, 48000*2), make([]float32, 48000*2) // 2.0 s
+	syCheck.Render(drainL, drainR)
+	tailL, tailR := make([]float32, 2400), make([]float32, 2400)
+	syCheck.Render(tailL, tailR)
+	var sustainedPeak float32
+	for _, v := range tailL {
+		if a := float32(math.Abs(float64(v))); a > sustainedPeak {
+			sustainedPeak = a
+		}
+	}
+	if atkPeak < 0.05 || sustainedPeak > atkPeak*0.15 {
+		t.Fatalf("expected struck piano decay under CC64=127: attackPeak=%.4f sustainedPeakAfter2s=%.4f", atkPeak, sustainedPeak)
+	}
+
+	// 2. Drive the full 16s 8-bar mixer graph offline across repeated 0->1->2->0 SwapGraph
+	// cycles + chord stabs + 44.1k PCM bed, verifying headroom (< 0.95) and zero stuck voices.
+	song, err := midi.Parse(audiokit.BuildStudioSongSMF())
+	if err != nil {
+		t.Fatal(err)
+	}
+	grandRaw, err := newSynthWithProgram(font, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tineRaw, err := newSynthWithProgram(font, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	padRaw, err := newSynthWithProgram(font, 88)
+	if err != nil {
+		t.Fatal(err)
+	}
+	syGrand := engine.NewInstrumentSource(mixerGrandTarget, grandRaw, nil)
+	syGrand.SetDefaultProgram(0, true)
+	syTine := engine.NewInstrumentSource(mixerTineTarget, tineRaw, nil)
+	syTine.SetDefaultProgram(4, true)
+	syPad := engine.NewInstrumentSource(mixerPadTarget, padRaw, nil)
+	syPad.SetDefaultProgram(88, true)
+
+	sq := seq.New(song, seq.Config{SampleRate: ntaudio.SampleRate})
+	sq.SetLoop(0, song.Duration(), true)
+	sq.Play()
+	driver := engine.NewSequencerDriver(sq)
+
+	pcmSrc, err := pcm.New(pcm.Config{
+		SampleRate:     44100,
+		Channels:       2,
+		EngineRate:     ntaudio.SampleRate,
+		JitterBuffer:   100 * time.Millisecond,
+		BufferCapacity: 800 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pcmSrc.Close()
+	pcmNode := engine.NewPCMSourceNode(mixerPCMTarget, pcmSrc)
+
+	ctrlRing := ring.New[ntaudio.Event](2048)
+	eng := engine.New(engine.Config{SampleRate: ntaudio.SampleRate})
+	eng.AttachProducer(ctrlRing)
+
+	synthMeter := &engine.AtomicMeter{}
+	pcmMeter := &engine.AtomicMeter{}
+	masterMeter := &engine.AtomicMeter{}
+	eng.SwapGraph(buildMixerGraph(0, 0.80, 0.80, driver, syGrand, syTine, syPad, pcmNode, synthMeter, pcmMeter, masterMeter))
+
+	sim := &mixerDemo{
+		eng:        eng,
+		ctrlRing:   ctrlRing,
+		driver:     driver,
+		sq:         sq,
+		syGrand:    syGrand,
+		syTine:     syTine,
+		syPad:      syPad,
+		pcmSrc:     pcmSrc,
+		pcmNode:    pcmNode,
+		pcmGen:     1,
+		masterGain: 0.80,
+	}
+	simClock := time.Unix(1_700_000_000, 0)
+	sim.pumpPCMFeederAt(simClock)
+
+	l := make([]float32, 256)
+	r := make([]float32, 256)
+	var cursor uint64
+	var maxMasterPeak float32
+	totalBlocks := (48000 * 16) / 256 // full 16s 8-bar progression
+	for b := 0; b < totalBlocks; b++ {
+		simTime := simClock.Add(ntaudio.FramesToDuration(cursor, ntaudio.SampleRate))
+		sim.pumpPCMFeederAt(simTime)
+		if b > 0 && b%375 == 0 { // swap topology every ~2s mid-bar
+			sim.topoIdx = (sim.topoIdx + 1) % len(mixerTopologyNames)
+			eng.SwapGraph(buildMixerGraph(sim.topoIdx, sim.masterGain, sim.masterGain, driver, syGrand, syTine, syPad, pcmNode, synthMeter, pcmMeter, masterMeter))
+		}
+		if b == 500 || b == 1400 {
+			fOn := cursor + 256
+			fOff := fOn + ntaudio.DurationToFrames(380*time.Millisecond, ntaudio.SampleRate)
+			for _, k := range []uint8{60, 64, 67, 71, 74} {
+				_ = ctrlRing.TryPush(ntaudio.NoteOnEvent(fOn, mixerGrandTarget, 0, k, 84))
+				_ = ctrlRing.TryPush(ntaudio.NoteOffEvent(fOff, mixerGrandTarget, 0, k, 0))
+			}
+		}
+		eng.Render(cursor, l, r)
+		for i := range l {
+			p := max(float32(math.Abs(float64(l[i]))), float32(math.Abs(float64(r[i]))))
+			if p > maxMasterPeak {
+				maxMasterPeak = p
+			}
+		}
+		cursor += 256
+	}
+	if maxMasterPeak < 0.05 || maxMasterPeak >= 0.95 {
+		t.Fatalf("unexpected mixer master peak across 8 bars + SwapGraph: %.4f (want in [0.05, 0.95))", maxMasterPeak)
+	}
+	if drift := math.Abs(pcmSrc.DriftPPM()); drift > 600 {
+		t.Fatalf("PCM drift controller saturated at %.1f ppm, want centered < 600 ppm", drift)
+	}
+
+	// Stop sequencer + pause PCM, cycle back through topologies 1 and 2, and verify
+	// all synths decay cleanly to silence (zero stuck infinite-loop voices).
+	sq.Stop()
+	pcmSrc.SetPaused(true)
+	for _, idx := range []int{1, 2, 1} {
+		eng.SwapGraph(buildMixerGraph(idx, sim.masterGain, sim.masterGain, driver, syGrand, syTine, syPad, pcmNode, synthMeter, pcmMeter, masterMeter))
+		for range 150 { // ~800 ms per topology
+			eng.Render(cursor, l, r)
+			cursor += 256
+		}
+	}
+	var quietPeak float32
+	for range 16 {
+		eng.Render(cursor, l, r)
+		for i := range l {
+			quietPeak = max(quietPeak, max(float32(math.Abs(float64(l[i]))), float32(math.Abs(float64(r[i])))))
+		}
+		cursor += 256
+	}
+	if quietPeak > 0.005 {
+		t.Fatalf("expected mixer synths to decay to silence after stop + SwapGraph, got peak=%.5f", quietPeak)
+	}
+}
+
+func TestMixerPauseAndStallBoundPCMBufferAndDrift(t *testing.T) {
+	const srcRate = 44100
+	const maxAllowedBuffered = uint64(5733) // 130 ms @ 44.1 kHz (near 100 ms target, never 300 ms)
+
+	font, err := sf2.ParseSoundFont(audiokit.BuildStudioSoundFont())
+	if err != nil {
+		t.Fatal(err)
+	}
+	grandRaw, err := newSynthWithProgram(font, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tineRaw, err := newSynthWithProgram(font, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	padRaw, err := newSynthWithProgram(font, 88)
+	if err != nil {
+		t.Fatal(err)
+	}
+	syGrand := engine.NewInstrumentSource(mixerGrandTarget, grandRaw, nil)
+	syTine := engine.NewInstrumentSource(mixerTineTarget, tineRaw, nil)
+	syPad := engine.NewInstrumentSource(mixerPadTarget, padRaw, nil)
+
+	song, err := midi.Parse(audiokit.BuildStudioSongSMF())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sq := seq.New(song, seq.Config{SampleRate: ntaudio.SampleRate})
+	sq.SetLoop(0, song.Duration(), true)
+	sq.Play()
+	driver := engine.NewSequencerDriver(sq)
+
+	pcmSrc, err := pcm.New(pcm.Config{
+		SampleRate:     srcRate,
+		Channels:       2,
+		EngineRate:     ntaudio.SampleRate,
+		JitterBuffer:   100 * time.Millisecond,
+		BufferCapacity: 800 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pcmSrc.Close()
+	pcmNode := engine.NewPCMSourceNode(mixerPCMTarget, pcmSrc)
+
+	ctrlRing := ring.New[ntaudio.Event](2048)
+	eng := engine.New(engine.Config{SampleRate: ntaudio.SampleRate})
+	eng.AttachProducer(ctrlRing)
+
+	synthMeter := &engine.AtomicMeter{}
+	pcmMeter := &engine.AtomicMeter{}
+	masterMeter := &engine.AtomicMeter{}
+	eng.SwapGraph(buildMixerGraph(0, 0.80, 0.80, driver, syGrand, syTine, syPad, pcmNode, synthMeter, pcmMeter, masterMeter))
+
+	simClock := time.Unix(1_700_000_000, 0)
+	sim := &mixerDemo{
+		eng:        eng,
+		ctrlRing:   ctrlRing,
+		driver:     driver,
+		sq:         sq,
+		syGrand:    syGrand,
+		syTine:     syTine,
+		syPad:      syPad,
+		pcmSrc:     pcmSrc,
+		pcmNode:    pcmNode,
+		nowFn:      func() time.Time { return simClock },
+		pcmGen:     1,
+		playing:    true,
+		rate:       1.0,
+		masterGain: 0.80,
+	}
+	sim.pumpPCMFeederAt(simClock)
+
+	l := make([]float32, 256)
+	r := make([]float32, 256)
+	var cursor uint64
+	stepPlayback := func(blocks int) {
+		for range blocks {
+			simClock = simClock.Add(ntaudio.FramesToDuration(256, ntaudio.SampleRate))
+			sim.pumpPCMFeederAt(simClock)
+			eng.Render(cursor, l, r)
+			cursor += 256
+		}
+	}
+
+	// 1. Steady-state warm-up (~500 ms):
+	stepPlayback(94)
+	if got := pcmSrc.BufferedFrames(); got > maxAllowedBuffered {
+		t.Fatalf("warm-up buffered %d frames (%.1f ms), want <= %d", got, float64(got)*1000/srcRate, maxAllowedBuffered)
+	}
+
+	// 2. Press [space] to pause, wait 1.5 s while 20 ms feeder ticks and audio renders continue, then press [space] to resume:
+	_, _ = sim.Update(tea.KeyPressMsg{Code: ' ', Text: " "})
+	for range 75 { // 75 * 20 ms = 1.5 s paused
+		simClock = simClock.Add(20 * time.Millisecond)
+		sim.pumpPCMFeederAt(simClock)
+		eng.Render(cursor, l, r)
+		cursor += 256
+	}
+	_, _ = sim.Update(tea.KeyPressMsg{Code: ' ', Text: " "})
+	sim.pumpPCMFeederAt(simClock)
+	if got := pcmSrc.BufferedFrames(); got > maxAllowedBuffered {
+		t.Fatalf("after [space] pause/resume buffered %d frames (%.1f ms), want <= %d", got, float64(got)*1000/srcRate, maxAllowedBuffered)
+	}
+	stepPlayback(94)
+	if drift := math.Abs(pcmSrc.DriftPPM()); drift > 600 {
+		t.Fatalf("after [space] pause/resume PCM drift pinned at %.1f ppm, want < 600 ppm", drift)
+	}
+
+	// 3. Direct SetPaused(true) -> 1.5 s feeder ticks -> SetPaused(false) without Update(" "):
+	pcmSrc.SetPaused(true)
+	for range 75 {
+		simClock = simClock.Add(20 * time.Millisecond)
+		sim.pumpPCMFeederAt(simClock)
+	}
+	pcmSrc.SetPaused(false)
+	simClock = simClock.Add(20 * time.Millisecond)
+	sim.pumpPCMFeederAt(simClock)
+	if got := pcmSrc.BufferedFrames(); got > maxAllowedBuffered {
+		t.Fatalf("after direct SetPaused pause/resume buffered %d frames (%.1f ms), want <= %d", got, float64(got)*1000/srcRate, maxAllowedBuffered)
+	}
+
+	// 4. Unpaused 1.5 s process suspend / debugger stop followed by a burst of feeder ticks before audio drains:
+	simClock = simClock.Add(1500 * time.Millisecond)
+	for range 10 {
+		sim.pumpPCMFeederAt(simClock)
+		simClock = simClock.Add(20 * time.Millisecond)
+	}
+	if got := pcmSrc.BufferedFrames(); got > maxAllowedBuffered {
+		t.Fatalf("after unpaused 1.5s stall buffered %d frames (%.1f ms), want <= %d", got, float64(got)*1000/srcRate, maxAllowedBuffered)
+	}
+	stepPlayback(94)
+	if drift := math.Abs(pcmSrc.DriftPPM()); drift > 600 {
+		t.Fatalf("after unpaused 1.5s stall PCM drift pinned at %.1f ppm, want < 600 ppm", drift)
+	}
+
+	// 5. Low-water startup render-ahead burst: drain ~85 ms of audio with only 2 ms of wall-clock
+	// elapsed, then verify the next feeder tick immediately re-anchors back to ~100 ms:
+	for range 16 { // 16 * 256 @ 48 kHz = 85.3 ms drained
+		eng.Render(cursor, l, r)
+		cursor += 256
+	}
+	simClock = simClock.Add(2 * time.Millisecond)
+	sim.pumpPCMFeederAt(simClock)
+	if got := pcmSrc.BufferedFrames(); got < 3969 || got > maxAllowedBuffered {
+		t.Fatalf("after low-water render-ahead burst buffered %d frames (%.1f ms), want in [3969, %d]",
+			got, float64(got)*1000/srcRate, maxAllowedBuffered)
+	}
+	stepPlayback(94)
+	if drift := math.Abs(pcmSrc.DriftPPM()); drift > 600 {
+		t.Fatalf("after low-water recovery PCM drift pinned at %.1f ppm, want < 600 ppm", drift)
+	}
+}
+
+func TestMixerFeederPartialWriteAccounting(t *testing.T) {
+	tightPCM, err := pcm.New(pcm.Config{
+		SampleRate:     44100,
+		Channels:       2,
+		EngineRate:     ntaudio.SampleRate,
+		JitterBuffer:   100 * time.Millisecond,
+		BufferCapacity: 115 * time.Millisecond, // caps ring near ~5,071 frames (< 6 chunks)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tightPCM.Close()
+
+	simClock := time.Unix(1_700_000_000, 0)
+	sim := &mixerDemo{
+		pcmSrc: tightPCM,
+		pcmGen: 1,
+		nowFn:  func() time.Time { return simClock },
+	}
+	sim.pumpPCMFeederAt(simClock) // primes 5 chunks (4,410 frames), remaining capacity < 1 chunk
+	// Advance 40 ms so dueChunks == 2 while remaining capacity accepts at most 0 chunks:
+	simClock = simClock.Add(40 * time.Millisecond)
+	sim.pumpPCMFeederAt(simClock)
+	if sim.feederSent > tightPCM.BufferedFrames() {
+		t.Fatalf("feederSent (%d) exceeded actual accepted frames (%d) after rejected WriteFloat32",
+			sim.feederSent, tightPCM.BufferedFrames())
+	}
+}
+
+func TestStudioSongDamperPedalLiftsSpanMultipleSynthBlocks(t *testing.T) {
+	song, err := midi.Parse(audiokit.BuildStudioSongSMF())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const minLiftGap = 15 * time.Duration(ntaudio.SynthBlockFrames) * time.Second / ntaudio.SampleRate // >= 20 ms
+
+	var pedalEvents []midi.TimedEvent
+	for _, te := range song.Events() {
+		if te.Event.Kind == ntaudio.EventCC && te.Event.A == ntaudio.CCSustainPedal {
+			pedalEvents = append(pedalEvents, te)
+		}
+	}
+	if len(pedalEvents) < 16 {
+		t.Fatalf("expected half-bar and barline damper events across 8 bars, got %d", len(pedalEvents))
+	}
+	for i, ev := range pedalEvents {
+		if ev.Event.B >= 64 {
+			continue
+		}
+		// Find next pedal-down (including across loop wrap to bar 0):
+		var gap time.Duration
+		found := false
+		for j := i + 1; j < len(pedalEvents); j++ {
+			if pedalEvents[j].Event.B >= 64 {
+				gap = pedalEvents[j].Time - ev.Time
+				found = true
+				break
+			}
+		}
+		if !found {
+			for j := 0; j <= i; j++ {
+				if pedalEvents[j].Event.B >= 64 {
+					gap = (song.Duration() - ev.Time) + pedalEvents[j].Time
+					found = true
+					break
+				}
+			}
+		}
+		if !found || gap < minLiftGap {
+			t.Fatalf("damper lift #%d at %v re-pressed after %v, want >= %v so voices release cleanly",
+				i, ev.Time, gap, minLiftGap)
+		}
 	}
 }

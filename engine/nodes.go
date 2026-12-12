@@ -30,9 +30,34 @@ import (
 const DefaultMaxBlockFrames = 4096
 
 // BlockCtx carries frame timing for a single DSP block evaluation.
+//
+// Composite or wrapper SourceNodes inside an Engine Graph should forward ctx
+// or derive sub-blocks via BlockCtx.Slice (and implement CompositeSource or
+// register inner nodes via GraphBuilder.RegisterSource) so enclosing Engine
+// render-step tracking, multi-sub-chunk block caching, SequencerDriver fan-out
+// tracking, and SwapGraph detach/reattach cleanup apply seamlessly. Hand-built
+// BlockCtx{Start, Frames} literals carry no Engine step identity and cache
+// only the single most recently rendered exact (Start, Frames) block; inner
+// sources rendered with literal contexts receive SwapGraph detach/reattach
+// cleanup only when exposed to the Graph via CompositeSource or
+// GraphBuilder.RegisterSource (unexposed inner sources called with literal
+// contexts receive no Engine detach or fan-out tracking).
 type BlockCtx struct {
 	Start  uint64
 	Frames int
+
+	eng            *Engine
+	sessEpoch      uint64
+	renderStep     uint64
+	streamFallback bool
+}
+
+// Slice returns a sub-block BlockCtx for [start, start+frames) while preserving
+// the enclosing Engine render-step identity for composite SourceNodes that sub-chunk.
+func (c BlockCtx) Slice(start uint64, frames int) BlockCtx {
+	c.Start = start
+	c.Frames = frames
+	return c
 }
 
 // MeterSnapshot holds instantaneous block peak and RMS levels in linear amplitude.
@@ -450,6 +475,13 @@ type SourceNode interface {
 	ResetSession()
 }
 
+// CompositeSource may be implemented by wrapper or composite SourceNodes
+// (such as Nebula stage chains) to expose inner SourceNodes for SwapGraph
+// attach/detach lifecycle tracking without separate GraphBuilder.RegisterSource calls.
+type CompositeSource interface {
+	WrappedSources() []SourceNode
+}
+
 // TargetMatcher may be implemented by composite SourceNodes (such as Nebula
 // stage chains) that handle EventParam messages for multiple node TargetIDs.
 type TargetMatcher interface {
@@ -520,9 +552,13 @@ func (s *StereoStage) ProcessStereo(left, right []float32) {
 // InstrumentSources, eliminating multi-sequencer drift when a song drives
 // multiple synths.
 type SequencerDriver struct {
-	sq           *seq.Sequencer
-	lookahead    *ring.SPSC[ntaudio.Event]
-	hasDelivered bool
+	sq            *seq.Sequencer
+	lookahead     *ring.SPSC[ntaudio.Event]
+	hasDelivered  bool
+	lastEngine    *Engine
+	lastSessEpoch uint64
+	lastStep      uint64
+	hasStep       bool
 }
 
 // NewSequencerDriver wraps sq in a reusable fan-out driver for GraphBuilder.
@@ -548,21 +584,60 @@ func (d *SequencerDriver) ResetSession() {
 func (d *SequencerDriver) ResetSessionAt(sessionEndFrame uint64) {
 	d.lookahead.Reset()
 	d.hasDelivered = false
+	d.lastEngine = nil
+	d.lastSessEpoch = 0
+	d.lastStep = 0
+	d.hasStep = false
 	if d.sq != nil {
 		d.sq.ResetSessionAt(sessionEndFrame)
 	}
 }
 
-func (d *SequencerDriver) stepChunk(subStart, subEnd uint64, targets []*InstrumentSource) {
+func isSameOrNextStep(prevEng *Engine, prevSess, prevStep uint64, curEng *Engine, curSess, curStep uint64) bool {
+	return prevEng == curEng && prevSess == curSess && (prevStep == curStep || prevStep+1 == curStep)
+}
+
+func drainRingBefore(r *ring.SPSC[ntaudio.Event], minFrame uint64) {
+	for {
+		ev, ok := r.Peek()
+		if !ok || ev.Frame >= minFrame {
+			break
+		}
+		r.ConsumeOne()
+	}
+}
+
+func (d *SequencerDriver) stepChunk(eng *Engine, sessEpoch, renderStep, subStart, subEnd uint64, targets []*InstrumentSource) {
+	if d.hasStep && !isSameOrNextStep(d.lastEngine, d.lastSessEpoch, d.lastStep, eng, sessEpoch, renderStep) {
+		drainRingBefore(d.lookahead, subStart)
+	}
+	d.lastEngine = eng
+	d.lastSessEpoch = sessEpoch
+	d.lastStep = renderStep
+	d.hasStep = true
+
 	for i := 0; i < len(targets); i++ {
 		tgt := targets[i]
 		if tgt == nil {
 			continue
 		}
-		tgt.drivenThisChunk = true
-		if tgt.lastDriver != d {
+		if tgt.lastDriver == d && tgt.lastEngine == eng && tgt.hasDriverStep &&
+			tgt.lastSessionEpoch == sessEpoch && tgt.lastDriverStep == renderStep {
+			continue
+		}
+		wasAttached := tgt.lastDriver == d && tgt.hasDriverStep &&
+			isSameOrNextStep(tgt.lastEngine, tgt.lastSessionEpoch, tgt.lastDriverStep, eng, sessEpoch, renderStep)
+		reattachReset := tgt.pendingReattachReset.Swap(false)
+		hadStepGap := (!wasAttached && reattachReset) || (tgt.hasRenderStep &&
+			!isSameOrNextStep(tgt.lastRenderEngine, tgt.lastRenderSess, tgt.lastRenderStep, eng, sessEpoch, renderStep))
+		if !wasAttached {
+			cutoff := max(tgt.detachWriteSeq.Swap(0), tgt.lastActiveWriteSeq)
+			if hadStepGap && cutoff > 0 {
+				tgt.liveQueue.DropNoteOnsBeforeUpToSeq(subStart, cutoff)
+			}
 			tgt.seqEvents.Reset()
-			if tgt.lastDriver != nil || tgt.lastSeq != nil {
+			if hadStepGap || tgt.lastDriver != nil || tgt.lastSeq != nil {
+				_ = tgt.seqEvents.TryPush(ntaudio.AllSoundOffEvent(subStart, tgt.target, 0, true))
 				_ = tgt.seqEvents.TryPush(ntaudio.SystemResetEvent(subStart, tgt.target))
 				_ = tgt.seqEvents.TryPush(ntaudio.AllNotesOffEvent(subStart, tgt.target, 0, true))
 				if dp := tgt.defaultProg.Load(); (dp & 0x100) != 0 {
@@ -573,10 +648,14 @@ func (d *SequencerDriver) stepChunk(subStart, subEnd uint64, targets []*Instrume
 			if d.hasDelivered && d.sq != nil {
 				d.sq.EmitChaseAtFrame(subStart, tgt.target, tgt.seqEvents)
 			}
+			tgt.liveQueue.RebaseBefore(subStart)
 			tgt.lastDriver = d
+			tgt.lastEngine = eng
 		} else {
-			// If a fanout target was not routed to any active strip in the previous chunk,
-			// drain stale events strictly before subStart so its ring cannot stall siblings.
+			tgt.detachWriteSeq.Store(0)
+			// If a fanout target was not routed to any active strip in the previous chunk
+			// (or if Engine.Render jumped ahead across a skipped block), apply any queued
+			// sequenced events strictly before subStart so its ring cannot stall siblings.
 			curInst := tgt.slot.Load()
 			for {
 				oldEv, ok := tgt.seqEvents.Peek()
@@ -589,6 +668,14 @@ func (d *SequencerDriver) stepChunk(subStart, subEnd uint64, targets []*Instrume
 				}
 			}
 		}
+		tgt.lastSessionEpoch = sessEpoch
+		tgt.lastDriverStep = renderStep
+		tgt.hasDriverStep = true
+		tgt.lastRenderEngine = eng
+		tgt.lastRenderSess = sessEpoch
+		tgt.lastRenderStep = renderStep
+		tgt.hasRenderStep = true
+		tgt.lastActiveWriteSeq = tgt.inRing.WriteCount()
 	}
 
 	hasTargetSpace := func() bool {
@@ -618,6 +705,16 @@ func (d *SequencerDriver) stepChunk(subStart, subEnd uint64, targets []*Instrume
 				if tgt == nil {
 					continue
 				}
+				dup := false
+				for j := 0; j < i; j++ {
+					if targets[j] == tgt {
+						dup = true
+						break
+					}
+				}
+				if dup {
+					continue
+				}
 				outEv := ev
 				outEv.Target = tgt.target
 				_ = tgt.seqEvents.TryPush(outEv)
@@ -629,27 +726,184 @@ func (d *SequencerDriver) stepChunk(subStart, subEnd uint64, targets []*Instrume
 	}
 }
 
+type graphDetachRecorder interface {
+	graphDetachTarget() any
+	recordGraphAttach(eng *Engine)
+	recordGraphDetach(eng *Engine)
+}
+
+type sourceBlockCache struct {
+	eng          *Engine
+	sess         uint64
+	step         uint64
+	promotedStep uint64
+	detachEpoch  uint64
+	inWriteSeq   uint64
+	start        uint64
+	frames       int
+	fromFallback bool
+	valid        bool
+}
+
+func (c *sourceBlockCache) reset() {
+	*c = sourceBlockCache{}
+}
+
+func (c *sourceBlockCache) lookup(ctx BlockCtx, total int, curDetachEpoch uint64, allowPromote, allowNilReuse bool) (off int, hit bool) {
+	if !c.valid || ctx.Start < c.start {
+		return 0, false
+	}
+	rel := ctx.Start - c.start
+	if rel >= uint64(c.frames) || uint64(total) > uint64(c.frames)-rel {
+		return 0, false
+	}
+	if ctx.eng == nil {
+		if c.eng == nil {
+			if !allowNilReuse || c.detachEpoch != curDetachEpoch || ctx.Start != c.start || total != c.frames {
+				return 0, false
+			}
+			return 0, true
+		}
+		if c.eng.sessionEpoch.Load() != c.sess {
+			return 0, false
+		}
+		curStep := c.eng.renderStep.Load()
+		if !c.fromFallback {
+			if curStep != c.step {
+				return 0, false
+			}
+			return int(rel), true
+		}
+		if c.detachEpoch != curDetachEpoch {
+			return 0, false
+		}
+		wantStep := c.step
+		if c.promotedStep != 0 {
+			wantStep = c.promotedStep
+		}
+		if curStep != wantStep {
+			return 0, false
+		}
+		return int(rel), true
+	}
+	if c.eng == nil {
+		if c.detachEpoch != curDetachEpoch || !allowPromote || ctx.Start != c.start || total != c.frames {
+			return 0, false
+		}
+		if !ctx.streamFallback {
+			c.eng = ctx.eng
+			c.sess = ctx.sessEpoch
+			c.step = ctx.renderStep
+			c.fromFallback = false
+			c.promotedStep = 0
+		}
+		return 0, true
+	}
+	if c.eng != ctx.eng || c.sess != ctx.sessEpoch {
+		return 0, false
+	}
+	if !c.fromFallback {
+		if c.step != ctx.renderStep {
+			return 0, false
+		}
+		return int(rel), true
+	}
+	if c.detachEpoch != curDetachEpoch {
+		return 0, false
+	}
+	if ctx.streamFallback {
+		if c.promotedStep == 0 {
+			if ctx.renderStep != c.step {
+				return 0, false
+			}
+		} else if ctx.renderStep != c.promotedStep {
+			return 0, false
+		}
+		return int(rel), true
+	}
+	if !allowPromote {
+		return 0, false
+	}
+	if c.promotedStep == 0 {
+		if ctx.renderStep != c.step+1 {
+			return 0, false
+		}
+	} else if ctx.renderStep != c.promotedStep && ctx.renderStep != c.promotedStep+1 {
+		return 0, false
+	}
+	off = int(rel)
+	if off+total == c.frames {
+		c.fromFallback = false
+		c.step = ctx.renderStep
+		c.promotedStep = 0
+	} else {
+		c.promotedStep = ctx.renderStep
+	}
+	return off, true
+}
+
+func (c *sourceBlockCache) canAppend(ctx BlockCtx, start uint64, frames, capFrames int, curDetachEpoch uint64) bool {
+	if ctx.eng == nil || !c.valid || c.start+uint64(c.frames) != start || c.frames+frames > capFrames || c.detachEpoch != curDetachEpoch {
+		return false
+	}
+	return c.eng == ctx.eng &&
+		c.sess == ctx.sessEpoch &&
+		c.step == ctx.renderStep &&
+		c.fromFallback == ctx.streamFallback
+}
+
+func (c *sourceBlockCache) store(ctx BlockCtx, start uint64, frames int, curDetachEpoch, inWriteSeq uint64) {
+	c.eng = ctx.eng
+	c.sess = ctx.sessEpoch
+	c.step = ctx.renderStep
+	c.promotedStep = 0
+	c.detachEpoch = curDetachEpoch
+	c.inWriteSeq = inWriteSeq
+	c.start = start
+	c.frames = frames
+	c.fromFallback = ctx.eng != nil && ctx.streamFallback
+	c.valid = true
+}
+
+func (c *sourceBlockCache) appendSubChunk(n int, inWriteSeq uint64) {
+	c.frames += n
+	c.inWriteSeq = inWriteSeq
+}
+
 // InstrumentSource adapts an inst.Instrument (via AtomicSlot) + optional
 // *seq.Sequencer into a reusable engine SourceNode.
 type InstrumentSource struct {
-	target       ntaudio.TargetID
-	slot         *inst.AtomicSlot
-	seqPtr       atomic.Pointer[seq.Sequencer]
-	defaultProg  atomic.Uint32
-	seqLookahead *ring.SPSC[ntaudio.Event]
-	seqEvents    *ring.SPSC[ntaudio.Event]
-	liveQueue    *ring.EventMerger
-	inRing       *ring.SPSC[ntaudio.Event]
+	target               ntaudio.TargetID
+	slot                 *inst.AtomicSlot
+	seqPtr               atomic.Pointer[seq.Sequencer]
+	defaultProg          atomic.Uint32
+	detachEpoch          atomic.Uint64
+	detachWriteSeq       atomic.Uint64
+	detachEng            atomic.Pointer[Engine]
+	detachSess           atomic.Uint64
+	detachStep           atomic.Uint64
+	hasDetachMark        atomic.Bool
+	pendingReattachReset atomic.Bool
+	seqLookahead         *ring.SPSC[ntaudio.Event]
+	seqEvents            *ring.SPSC[ntaudio.Event]
+	liveQueue            *ring.EventMerger
+	inRing               *ring.SPSC[ntaudio.Event]
 
-	lastInst        inst.Instrument
-	lastSeq         *seq.Sequencer
-	lastDriver      *SequencerDriver
-	drivenThisChunk bool
-	lastStart       uint64
-	lastLen         int
-	hasBlock        bool
-	cacheL          []float32
-	cacheR          []float32
+	lastInst           inst.Instrument
+	lastSeq            *seq.Sequencer
+	lastDriver         *SequencerDriver
+	lastEngine         *Engine
+	lastSessionEpoch   uint64
+	lastDriverStep     uint64
+	hasDriverStep      bool
+	lastRenderEngine   *Engine
+	lastRenderSess     uint64
+	lastRenderStep     uint64
+	hasRenderStep      bool
+	lastActiveWriteSeq uint64
+	cache              sourceBlockCache
+	cacheL             []float32
+	cacheR             []float32
 }
 
 // NewInstrumentSource constructs a reusable InstrumentSource.
@@ -679,7 +933,7 @@ func (s *InstrumentSource) SetMaxBlockFrames(maxBlockFrames int) {
 	if maxBlockFrames > len(s.cacheL) {
 		s.cacheL = make([]float32, maxBlockFrames)
 		s.cacheR = make([]float32, maxBlockFrames)
-		s.hasBlock = false
+		s.cache.reset()
 	}
 }
 
@@ -704,17 +958,74 @@ func (s *InstrumentSource) HandleEvent(ev ntaudio.Event) {
 	s.inRing.TryPush(ev)
 }
 
+func (s *InstrumentSource) graphDetachTarget() any {
+	if s == nil {
+		return nil
+	}
+	return s
+}
+
+func (s *InstrumentSource) recordGraphAttach(eng *Engine) {
+	if s == nil {
+		return
+	}
+	s.detachEpoch.Add(1)
+	if s.hasDetachMark.Swap(false) {
+		dEng := s.detachEng.Swap(nil)
+		dSess := s.detachSess.Load()
+		dStep := s.detachStep.Load()
+		if eng != nil && dEng == eng && dSess == eng.sessionEpoch.Load() && dStep == eng.renderStep.Load() {
+			if !s.pendingReattachReset.Load() {
+				s.detachWriteSeq.Store(0)
+			}
+		} else {
+			s.pendingReattachReset.Store(true)
+		}
+	}
+}
+
+func (s *InstrumentSource) recordGraphDetach(eng *Engine) {
+	if s == nil {
+		return
+	}
+	s.detachEpoch.Add(1)
+	s.detachWriteSeq.Store(s.inRing.WriteCount())
+	if eng != nil {
+		s.detachEng.Store(eng)
+		s.detachSess.Store(eng.sessionEpoch.Load())
+		s.detachStep.Store(eng.renderStep.Load())
+		s.hasDetachMark.Store(true)
+	}
+}
+
 func (s *InstrumentSource) ResetSession() {
 	s.ResetSessionAt(0)
 }
 
 func (s *InstrumentSource) ResetSessionAt(sessionEndFrame uint64) {
+	if s == nil {
+		return
+	}
 	s.seqLookahead.Reset()
 	s.seqEvents.Reset()
 	s.liveQueue.Reset()
-	s.hasBlock = false
+	s.detachWriteSeq.Store(0)
+	s.hasDetachMark.Store(false)
+	s.detachEng.Store(nil)
+	s.detachSess.Store(0)
+	s.detachStep.Store(0)
+	s.pendingReattachReset.Store(false)
+	s.cache.reset()
 	s.lastDriver = nil
-	s.drivenThisChunk = false
+	s.lastEngine = nil
+	s.lastSessionEpoch = 0
+	s.lastDriverStep = 0
+	s.hasDriverStep = false
+	s.lastRenderEngine = nil
+	s.lastRenderSess = 0
+	s.lastRenderStep = 0
+	s.hasRenderStep = false
+	s.lastActiveWriteSeq = 0
 	ins := s.slot.Load()
 	s.lastInst = ins
 	if ins != nil {
@@ -735,13 +1046,54 @@ func (s *InstrumentSource) RenderStereo(ctx BlockCtx, left, right []float32) {
 	if total <= 0 {
 		return
 	}
-	if total <= len(s.cacheL) && s.hasBlock && s.lastStart == ctx.Start && s.lastLen == total {
-		copy(left[:total], s.cacheL[:total])
-		copy(right[:total], s.cacheR[:total])
+	if !ctx.streamFallback && s.hasDetachMark.Load() {
+		dEng := s.detachEng.Load()
+		if dEng != nil && dEng.inMasterRender.Load() > 0 &&
+			dEng.sessionEpoch.Load() == s.detachSess.Load() &&
+			dEng.renderStep.Load() == s.detachStep.Load()+1 {
+			s.hasDetachMark.Store(false)
+			s.detachEng.Store(nil)
+			if !s.pendingReattachReset.Load() {
+				s.detachWriteSeq.Store(0)
+			}
+		}
+	}
+	inEngineStep := ctx.eng != nil && !ctx.streamFallback
+	curDetachEpoch := s.detachEpoch.Load()
+	pendingReset := s.pendingReattachReset.Load()
+	_, hasPendingSeq := s.seqEvents.Peek()
+	allowPromote := !pendingReset && (!inEngineStep ||
+		((!s.hasRenderStep || isSameOrNextStep(s.lastRenderEngine, s.lastRenderSess, s.lastRenderStep, ctx.eng, ctx.sessEpoch, ctx.renderStep)) &&
+			s.detachWriteSeq.Load() == 0 &&
+			!hasPendingSeq))
+	allowNilReuse := !pendingReset &&
+		s.slot.Load() == s.lastInst &&
+		s.seqPtr.Load() == s.lastSeq &&
+		s.inRing.WriteCount() == s.cache.inWriteSeq &&
+		!hasPendingSeq
+	if off, hit := s.cache.lookup(ctx, total, curDetachEpoch, allowPromote, allowNilReuse); hit {
+		if inEngineStep {
+			s.lastRenderEngine = ctx.eng
+			s.lastRenderSess = ctx.sessEpoch
+			s.lastRenderStep = ctx.renderStep
+			s.hasRenderStep = true
+			s.lastActiveWriteSeq = s.inRing.WriteCount()
+		}
+		copy(left[:total], s.cacheL[off:off+total])
+		copy(right[:total], s.cacheR[off:off+total])
 		return
 	}
-	wasDriven := s.drivenThisChunk
-	s.drivenThisChunk = false
+	wasDriven := false
+	if inEngineStep {
+		wasDriven = s.hasDriverStep &&
+			s.lastEngine == ctx.eng &&
+			s.lastSessionEpoch == ctx.sessEpoch &&
+			s.lastDriverStep == ctx.renderStep
+	} else if !ctx.streamFallback && s.hasDriverStep && s.lastEngine != nil {
+		wasDriven = s.lastEngine.sessionEpoch.Load() == s.lastSessionEpoch &&
+			s.lastEngine.renderStep.Load() == s.lastDriverStep &&
+			s.lastEngine.inMasterRender.Load() > 0
+	}
 	curInst := s.slot.Load()
 	if curInst != s.lastInst {
 		if s.lastInst != nil && curInst != nil {
@@ -753,29 +1105,90 @@ func (s *InstrumentSource) RenderStereo(ctx BlockCtx, left, right []float32) {
 	}
 	var sq *seq.Sequencer
 	if !wasDriven {
-		if s.lastDriver != nil {
+		reattachReset := !ctx.streamFallback && s.pendingReattachReset.Swap(false)
+		hadStepGap := reattachReset || (inEngineStep && s.hasRenderStep &&
+			!isSameOrNextStep(s.lastRenderEngine, s.lastRenderSess, s.lastRenderStep, ctx.eng, ctx.sessEpoch, ctx.renderStep))
+		var cutoff uint64
+		if inEngineStep || reattachReset {
+			cutoff = s.detachWriteSeq.Swap(0)
+			if hadStepGap && s.lastActiveWriteSeq > cutoff {
+				cutoff = s.lastActiveWriteSeq
+			}
+		}
+		if hadStepGap && cutoff > 0 {
+			s.liveQueue.DropNoteOnsBeforeUpToSeq(ctx.Start, cutoff)
+		}
+		hadDriver := !ctx.streamFallback && s.lastDriver != nil
+		if hadDriver {
 			s.seqLookahead.Reset()
 			s.seqEvents.Reset()
+			_ = s.seqEvents.TryPush(ntaudio.AllSoundOffEvent(ctx.Start, s.target, 0, true))
 			_ = s.seqEvents.TryPush(ntaudio.SystemResetEvent(ctx.Start, s.target))
 			_ = s.seqEvents.TryPush(ntaudio.AllNotesOffEvent(ctx.Start, s.target, 0, true))
 			if dp := s.defaultProg.Load(); (dp & 0x100) != 0 {
 				_ = s.seqEvents.TryPush(ntaudio.ProgramEvent(ctx.Start, s.target, 0, uint8(dp&0x7F)))
 			}
+			s.liveQueue.RebaseBefore(ctx.Start)
 			s.lastDriver = nil
+			s.lastEngine = nil
+			s.lastSessionEpoch = 0
+			s.lastDriverStep = 0
+			s.hasDriverStep = false
 		}
 		sq = s.seqPtr.Load()
 		if sq != s.lastSeq {
 			s.seqLookahead.Reset()
 			if s.lastSeq != nil {
 				s.seqEvents.Reset()
+				if hadStepGap || hadDriver {
+					for ch := uint8(0); ch < 16; ch++ {
+						_ = s.seqEvents.TryPush(ntaudio.CCEvent(ctx.Start, s.target, ch, ntaudio.CCSustainPedal, 0))
+						_ = s.seqEvents.TryPush(ntaudio.CCEvent(ctx.Start, s.target, ch, ntaudio.CCSostenuto, 0))
+					}
+					_ = s.seqEvents.TryPush(ntaudio.AllSoundOffEvent(ctx.Start, s.target, 0, true))
+				}
 				_ = s.seqEvents.TryPush(ntaudio.SystemResetEvent(ctx.Start, s.target))
 				_ = s.seqEvents.TryPush(ntaudio.AllNotesOffEvent(ctx.Start, s.target, 0, true))
 				if dp := s.defaultProg.Load(); (dp & 0x100) != 0 {
 					_ = s.seqEvents.TryPush(ntaudio.ProgramEvent(ctx.Start, s.target, 0, uint8(dp&0x7F)))
 				}
+				s.liveQueue.RebaseBefore(ctx.Start)
+			} else if hadStepGap && !hadDriver {
+				s.seqEvents.Reset()
+				for ch := uint8(0); ch < 16; ch++ {
+					_ = s.seqEvents.TryPush(ntaudio.CCEvent(ctx.Start, s.target, ch, ntaudio.CCSustainPedal, 0))
+					_ = s.seqEvents.TryPush(ntaudio.CCEvent(ctx.Start, s.target, ch, ntaudio.CCSostenuto, 0))
+				}
+				_ = s.seqEvents.TryPush(ntaudio.AllSoundOffEvent(ctx.Start, s.target, 0, true))
+				_ = s.seqEvents.TryPush(ntaudio.AllNotesOffEvent(ctx.Start, s.target, 0, true))
+				s.liveQueue.RebaseBefore(ctx.Start)
 			}
 			s.lastSeq = sq
+		} else if hadStepGap && !hadDriver {
+			drainRingBefore(s.seqLookahead, ctx.Start)
+			s.seqEvents.Reset()
+			for ch := uint8(0); ch < 16; ch++ {
+				_ = s.seqEvents.TryPush(ntaudio.CCEvent(ctx.Start, s.target, ch, ntaudio.CCSustainPedal, 0))
+				_ = s.seqEvents.TryPush(ntaudio.CCEvent(ctx.Start, s.target, ch, ntaudio.CCSostenuto, 0))
+			}
+			_ = s.seqEvents.TryPush(ntaudio.AllSoundOffEvent(ctx.Start, s.target, 0, true))
+			_ = s.seqEvents.TryPush(ntaudio.AllNotesOffEvent(ctx.Start, s.target, 0, true))
+			if sq != nil {
+				sq.EmitChaseAtFrame(ctx.Start, s.target, s.seqEvents)
+			}
+			s.liveQueue.RebaseBefore(ctx.Start)
 		}
+	}
+	if inEngineStep {
+		s.lastRenderEngine = ctx.eng
+		s.lastRenderSess = ctx.sessEpoch
+		s.lastRenderStep = ctx.renderStep
+		s.hasRenderStep = true
+	} else if !ctx.streamFallback && !wasDriven {
+		s.lastRenderEngine = nil
+		s.lastRenderSess = 0
+		s.lastRenderStep = 0
+		s.hasRenderStep = false
 	}
 	for off := 0; off < total; {
 		n := min(total-off, len(s.cacheL))
@@ -799,34 +1212,48 @@ func (s *InstrumentSource) RenderStereo(ctx BlockCtx, left, right []float32) {
 				}
 			}
 		}
-		cL := s.cacheL[:n]
-		cR := s.cacheR[:n]
+		cacheOff := 0
+		appending := total <= len(s.cacheL) && s.cache.canAppend(ctx, subStart, n, len(s.cacheL), curDetachEpoch)
+		if appending {
+			cacheOff = s.cache.frames
+		}
+		cL := s.cacheL[cacheOff : cacheOff+n]
+		cR := s.cacheR[cacheOff : cacheOff+n]
 		clear(cL)
 		clear(cR)
 		inst.RenderBlockFromRingAndMerger(curInst, subStart, s.seqEvents, s.liveQueue, cL, cR)
 		copy(left[off:off+n], cL)
 		copy(right[off:off+n], cR)
 		if total <= len(s.cacheL) {
-			s.lastStart = subStart
-			s.lastLen = n
-			s.hasBlock = true
+			inSeq := s.inRing.WriteCount()
+			if appending {
+				s.cache.appendSubChunk(n, inSeq)
+			} else {
+				s.cache.store(ctx, subStart, n, curDetachEpoch, inSeq)
+			}
 		} else {
-			s.hasBlock = false
+			s.cache.reset()
 		}
 		off += n
+	}
+	if !ctx.streamFallback {
+		s.lastActiveWriteSeq = s.inRing.WriteCount()
 	}
 }
 
 // PCMSourceNode adapts a *pcm.Source into an engine SourceNode.
 type PCMSourceNode struct {
-	target ntaudio.TargetID
-	src    *pcm.Source
+	target      ntaudio.TargetID
+	src         *pcm.Source
+	detachEpoch atomic.Uint64
 
-	lastStart uint64
-	lastLen   int
-	hasBlock  bool
-	cacheL    []float32
-	cacheR    []float32
+	lastRenderEngine *Engine
+	lastRenderSess   uint64
+	lastRenderStep   uint64
+	hasRenderStep    bool
+	cache            sourceBlockCache
+	cacheL           []float32
+	cacheR           []float32
 }
 
 // NewPCMSourceNode wraps src as an engine SourceNode.
@@ -845,15 +1272,36 @@ func (p *PCMSourceNode) SetMaxBlockFrames(maxBlockFrames int) {
 	if maxBlockFrames > len(p.cacheL) {
 		p.cacheL = make([]float32, maxBlockFrames)
 		p.cacheR = make([]float32, maxBlockFrames)
-		p.hasBlock = false
+		p.cache.reset()
 	}
 }
 
 func (p *PCMSourceNode) TargetID() ntaudio.TargetID { return p.target }
 func (p *PCMSourceNode) Source() *pcm.Source        { return p.src }
 
+func (p *PCMSourceNode) graphDetachTarget() any {
+	if p == nil {
+		return nil
+	}
+	return p
+}
+
+func (p *PCMSourceNode) recordGraphAttach(_ *Engine) {
+	if p == nil {
+		return
+	}
+	p.detachEpoch.Add(1)
+}
+
+func (p *PCMSourceNode) recordGraphDetach(_ *Engine) {
+	if p == nil {
+		return
+	}
+	p.detachEpoch.Add(1)
+}
+
 func (p *PCMSourceNode) HandleEvent(ev ntaudio.Event) {
-	if p.src == nil || ev.Kind != ntaudio.EventParam {
+	if p == nil || p.src == nil || ev.Kind != ntaudio.EventParam {
 		return
 	}
 	if ev.Aux == ntaudio.ParamGain {
@@ -865,7 +1313,14 @@ func (p *PCMSourceNode) HandleEvent(ev ntaudio.Event) {
 }
 
 func (p *PCMSourceNode) ResetSession() {
-	p.hasBlock = false
+	if p == nil {
+		return
+	}
+	p.lastRenderEngine = nil
+	p.lastRenderSess = 0
+	p.lastRenderStep = 0
+	p.hasRenderStep = false
+	p.cache.reset()
 }
 
 func (p *PCMSourceNode) RenderStereo(ctx BlockCtx, left, right []float32) {
@@ -875,25 +1330,49 @@ func (p *PCMSourceNode) RenderStereo(ctx BlockCtx, left, right []float32) {
 		clear(right[:max(0, total)])
 		return
 	}
-	if total <= len(p.cacheL) && p.hasBlock && p.lastStart == ctx.Start && p.lastLen == total {
-		copy(left[:total], p.cacheL[:total])
-		copy(right[:total], p.cacheR[:total])
+	inEngineStep := ctx.eng != nil && !ctx.streamFallback
+	curDetachEpoch := p.detachEpoch.Load()
+	allowPromote := !inEngineStep ||
+		!p.hasRenderStep ||
+		isSameOrNextStep(p.lastRenderEngine, p.lastRenderSess, p.lastRenderStep, ctx.eng, ctx.sessEpoch, ctx.renderStep)
+	if off, hit := p.cache.lookup(ctx, total, curDetachEpoch, allowPromote, true); hit {
+		if inEngineStep {
+			p.lastRenderEngine = ctx.eng
+			p.lastRenderSess = ctx.sessEpoch
+			p.lastRenderStep = ctx.renderStep
+			p.hasRenderStep = true
+		}
+		copy(left[:total], p.cacheL[off:off+total])
+		copy(right[:total], p.cacheR[off:off+total])
 		return
+	}
+	if inEngineStep {
+		p.lastRenderEngine = ctx.eng
+		p.lastRenderSess = ctx.sessEpoch
+		p.lastRenderStep = ctx.renderStep
+		p.hasRenderStep = true
 	}
 	for off := 0; off < total; {
 		n := min(total-off, len(p.cacheL))
 		subStart := ctx.Start + uint64(off)
-		cL := p.cacheL[:n]
-		cR := p.cacheR[:n]
+		cacheOff := 0
+		appending := total <= len(p.cacheL) && p.cache.canAppend(ctx, subStart, n, len(p.cacheL), curDetachEpoch)
+		if appending {
+			cacheOff = p.cache.frames
+		}
+		cL := p.cacheL[cacheOff : cacheOff+n]
+		cR := p.cacheR[cacheOff : cacheOff+n]
 		p.src.Render(subStart, cL, cR)
 		copy(left[off:off+n], cL)
 		copy(right[off:off+n], cR)
 		if total <= len(p.cacheL) {
-			p.lastStart = subStart
-			p.lastLen = n
-			p.hasBlock = true
+			if appending {
+				p.cache.appendSubChunk(n, 0)
+			} else {
+				p.cache.store(ctx, subStart, n, curDetachEpoch, 0)
+			}
 		} else {
-			p.hasBlock = false
+			p.cache.reset()
 		}
 		off += n
 	}

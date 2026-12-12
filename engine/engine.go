@@ -26,13 +26,12 @@ const (
 // into a named/indexed stereo Bus (used for head-locked beds, UI sounds, and
 // non-spatial synth patches).
 type ChannelStrip struct {
-	Target     ntaudio.TargetID
-	Source     SourceNode
-	BusIndex   int
-	Gain       GainRamp
-	Pan        PanRamp
-	Meter      *AtomicMeter
-	sourceSlot int
+	Target   ntaudio.TargetID
+	Source   SourceNode
+	BusIndex int
+	Gain     GainRamp
+	Pan      PanRamp
+	Meter    *AtomicMeter
 }
 
 // EmitterStrip routes a SourceNode through smoothed pre-spatial mono Gain into
@@ -47,10 +46,14 @@ type EmitterStrip struct {
 	Panner         spatial.Panner
 	Meter          *AtomicMeter
 	RoutedToMaster bool
-	sourceSlot     int
+}
 
-	// Preallocated mono stream cache filled during Graph.renderBlock so
-	// RenderStream(StreamID, start, mono) copies exact samples with 0 duplicate synthesis:
+type emitterCacheSlot struct {
+	streamID            ntaudio.StreamID
+	target              ntaudio.TargetID
+	source              SourceNode
+	sourceComparable    bool
+	sessEpoch           uint64
 	cachedStart         uint64
 	cachedLen           int
 	hasCached           bool
@@ -63,7 +66,31 @@ type EmitterStrip struct {
 	overflowStart       uint64
 	overflowEnd         uint64
 	overflowPreGain     GainRamp
-	overflowMasterGain  GainRamp
+}
+
+func (c *emitterCacheSlot) reset() {
+	c.streamID = 0
+	c.target = 0
+	c.source = nil
+	c.sourceComparable = false
+	c.hasCached = false
+	c.cachedLen = 0
+	c.hasOverflowCached = false
+	c.overflowCachedLen = 0
+	c.hasOverflow = false
+}
+
+const maxRecordedMasterChunks = 64
+
+type masterChunkRamp struct {
+	start  uint64
+	frames int
+	gain   GainRamp
+}
+
+type streamRenderBank struct {
+	slots        []emitterCacheSlot
+	masterChunks []masterChunkRamp
 }
 
 // BusStrip sums stereo contributions from ChannelStrips and EmitterStrips,
@@ -77,8 +104,6 @@ type BusStrip struct {
 	Meter     *AtomicMeter
 	DestBuses []int
 	ToMaster  bool
-	bufL      []float32
-	bufR      []float32
 }
 
 type seqFanout struct {
@@ -111,15 +136,26 @@ func (s *sourceCacheSlot) reset() {
 // Engine.SwapGraph. All scratch buffers are allocated at Build time; evaluating
 // a Graph on the render path allocates zero bytes.
 type Graph struct {
-	maxBlock     int
-	sources      []SourceNode
-	sideTaps     []SourceNode
-	sideTapSlots []int
-	sourceSlots  []sourceCacheSlot
-	seqFans      []seqFanout
-	channels     []*ChannelStrip
-	emitters     []*EmitterStrip
-	buses        []*BusStrip
+	maxBlock             int
+	wantMonoCap          int
+	wantOverflowCap      int
+	sources              []SourceNode
+	sideTaps             []SourceNode
+	sideTapSlots         []int
+	channelSlots         []int
+	emitterSlots         []int
+	emitterRouted        []bool
+	emitterSrcComparable []bool
+	sourceSlots          []sourceCacheSlot
+	seqFans              []seqFanout
+	channels             []*ChannelStrip
+	emitters             []*EmitterStrip
+	buses                []*BusStrip
+	busToMaster          []bool
+	busDestBuses         [][]int
+	busStages            [][]*StereoStage
+	busBufL              [][]float32
+	busBufR              [][]float32
 
 	masterTarget         ntaudio.TargetID
 	masterGain           GainRamp
@@ -193,8 +229,6 @@ func (b *GraphBuilder) AddBus(target ntaudio.TargetID, name string, initialGain 
 		Gain:     NewGainRamp(initialGain),
 		Meter:    meter,
 		ToMaster: true,
-		bufL:     make([]float32, b.maxBlock),
-		bufR:     make([]float32, b.maxBlock),
 	})
 	return idx
 }
@@ -225,7 +259,9 @@ func (b *GraphBuilder) AddBusStages(busIndex int, stages ...*StereoStage) {
 	b.buses[busIndex].Stages = append(b.buses[busIndex].Stages, stages...)
 }
 
-// AddChannel adds a stereo ChannelStrip feeding busIndex.
+// AddChannel adds a stereo ChannelStrip feeding busIndex. The returned pointer
+// is shared with Graphs built from b; once swapped into an active Engine, update
+// live parameters via ParamEvent rather than mutating fields unsynchronized.
 func (b *GraphBuilder) AddChannel(target ntaudio.TargetID, src SourceNode, busIndex int, gain, pan float32, meter *AtomicMeter) *ChannelStrip {
 	b.trackSource(src)
 	if busIndex < 0 || busIndex >= len(b.buses) {
@@ -235,13 +271,12 @@ func (b *GraphBuilder) AddChannel(target ntaudio.TargetID, src SourceNode, busIn
 		meter = &AtomicMeter{}
 	}
 	cs := &ChannelStrip{
-		Target:     target,
-		Source:     src,
-		BusIndex:   busIndex,
-		Gain:       NewGainRamp(gain),
-		Pan:        NewPanRamp(pan),
-		Meter:      meter,
-		sourceSlot: -1,
+		Target:   target,
+		Source:   src,
+		BusIndex: busIndex,
+		Gain:     NewGainRamp(gain),
+		Pan:      NewPanRamp(pan),
+		Meter:    meter,
 	}
 	b.channels = append(b.channels, cs)
 	return cs
@@ -264,6 +299,8 @@ func (b *GraphBuilder) effectiveEmitterCacheFrames() int {
 }
 
 // AddEmitter adds a 3D spatial EmitterStrip (Source -> PreGain -> StreamID -> Panner -> Bus).
+// The returned pointer is shared with Graphs built from b; once swapped into an
+// active Engine, update live parameters via ParamEvent rather than mutating fields unsynchronized.
 func (b *GraphBuilder) AddEmitter(
 	target ntaudio.TargetID,
 	streamID ntaudio.StreamID,
@@ -283,16 +320,14 @@ func (b *GraphBuilder) AddEmitter(
 		meter = &AtomicMeter{}
 	}
 	es := &EmitterStrip{
-		Target:      target,
-		StreamID:    streamID,
-		Source:      src,
-		BusIndex:    busIndex,
-		PreGain:     NewGainRamp(1.0),
-		Params:      params.Sanitized(),
-		Meter:       meter,
-		sourceSlot:  -1,
-		monoBuf:     make([]float32, b.effectiveEmitterCacheFrames()),
-		overflowBuf: make([]float32, b.maxBlock*emitterOverflowBlocks),
+		Target:         target,
+		StreamID:       streamID,
+		Source:         src,
+		BusIndex:       busIndex,
+		PreGain:        NewGainRamp(1.0),
+		Params:         params.Sanitized(),
+		Meter:          meter,
+		RoutedToMaster: b.buses[busIndex].ToMaster,
 	}
 	b.emitters = append(b.emitters, es)
 	return es
@@ -315,15 +350,47 @@ func (b *GraphBuilder) AddSideTap(src SourceNode) {
 }
 
 // AddSequencerFanout schedules driver to advance once per render chunk and fan
-// its MIDI events out in lockstep to targets.
+// its MIDI events out in lockstep to targets. Duplicate targets and multiple
+// AddSequencerFanout calls for the same driver are coalesced automatically.
 func (b *GraphBuilder) AddSequencerFanout(driver *SequencerDriver, targets []*InstrumentSource) {
 	if driver == nil || len(targets) == 0 {
 		return
 	}
+	for i := range b.seqFans {
+		if b.seqFans[i].driver == driver {
+			for _, t := range targets {
+				if t == nil {
+					continue
+				}
+				b.trackSource(t)
+				dup := false
+				for _, existing := range b.seqFans[i].targets {
+					if existing == t {
+						dup = true
+						break
+					}
+				}
+				if !dup {
+					b.seqFans[i].targets = append(b.seqFans[i].targets, t)
+				}
+			}
+			return
+		}
+	}
 	cp := make([]*InstrumentSource, 0, len(targets))
 	for _, t := range targets {
-		if t != nil {
-			b.trackSource(t)
+		if t == nil {
+			continue
+		}
+		b.trackSource(t)
+		dup := false
+		for _, existing := range cp {
+			if existing == t {
+				dup = true
+				break
+			}
+		}
+		if !dup {
 			cp = append(cp, t)
 		}
 	}
@@ -372,19 +439,26 @@ func (b *GraphBuilder) Build() *Graph {
 	wantMonoCap := b.effectiveEmitterCacheFrames()
 	wantOverflowCap := b.maxBlock * emitterOverflowBlocks
 	graphHasPostEmitterStages := false
-	for _, em := range b.emitters {
-		if len(em.monoBuf) < wantMonoCap {
-			em.monoBuf = make([]float32, wantMonoCap)
+	isComparable := func(s SourceNode) bool {
+		if s == nil {
+			return false
 		}
-		if len(em.overflowBuf) < wantOverflowCap {
-			em.overflowBuf = make([]float32, wantOverflowCap)
-		}
+		rt := reflect.TypeOf(s)
+		return rt != nil && rt.Comparable()
+	}
+	emitterRouted := make([]bool, len(b.emitters))
+	emitterSrcComparable := make([]bool, len(b.emitters))
+	for i, em := range b.emitters {
+		routed := false
 		if em.BusIndex >= 0 && em.BusIndex < len(b.buses) {
-			em.RoutedToMaster = reachesMaster[em.BusIndex]
+			routed = reachesMaster[em.BusIndex]
 			if hasPostStages[em.BusIndex] {
 				graphHasPostEmitterStages = true
 			}
 		}
+		emitterRouted[i] = routed
+		emitterSrcComparable[i] = isComparable(em.Source)
+		em.RoutedToMaster = routed
 	}
 
 	// Preallocate Graph-owned maxBlock stereo caches for any SourceNode shared across
@@ -393,13 +467,6 @@ func (b *GraphBuilder) Build() *Graph {
 	// without mutating live SourceNodes that may still be active in a previous Graph.
 	refCounts := make(map[SourceNode]int, len(b.sources))
 	emitterSources := make(map[SourceNode]bool, len(b.emitters))
-	isComparable := func(s SourceNode) bool {
-		if s == nil {
-			return false
-		}
-		rt := reflect.TypeOf(s)
-		return rt != nil && rt.Comparable()
-	}
 	for _, ch := range b.channels {
 		if isComparable(ch.Source) {
 			refCounts[ch.Source]++
@@ -437,27 +504,104 @@ func (b *GraphBuilder) Build() *Graph {
 		slotBySource[s] = idx
 		return idx
 	}
-	for _, ch := range b.channels {
-		ch.sourceSlot = assignSlot(ch.Source)
+	var gChannels []*ChannelStrip
+	channelSlots := make([]int, len(b.channels))
+	if len(b.channels) > 0 {
+		gChannels = make([]*ChannelStrip, len(b.channels))
+		copy(gChannels, b.channels)
+		for i, ch := range gChannels {
+			channelSlots[i] = assignSlot(ch.Source)
+		}
 	}
-	for _, em := range b.emitters {
-		em.sourceSlot = assignSlot(em.Source)
+	var gEmitters []*EmitterStrip
+	emitterSlots := make([]int, len(b.emitters))
+	if len(b.emitters) > 0 {
+		gEmitters = make([]*EmitterStrip, len(b.emitters))
+		copy(gEmitters, b.emitters)
+		for i, em := range gEmitters {
+			emitterSlots[i] = assignSlot(em.Source)
+		}
 	}
 	sideTapSlots := make([]int, len(b.sideTaps))
 	for i, tap := range b.sideTaps {
 		sideTapSlots[i] = assignSlot(tap)
 	}
+	var gSources []SourceNode
+	if len(b.sources) > 0 {
+		gSources = make([]SourceNode, len(b.sources))
+		copy(gSources, b.sources)
+	}
+	var gSideTaps []SourceNode
+	if len(b.sideTaps) > 0 {
+		gSideTaps = make([]SourceNode, len(b.sideTaps))
+		copy(gSideTaps, b.sideTaps)
+	}
+	var gSeqFans []seqFanout
+	if len(b.seqFans) > 0 {
+		gSeqFans = make([]seqFanout, len(b.seqFans))
+		for i, f := range b.seqFans {
+			tgts := make([]*InstrumentSource, len(f.targets))
+			copy(tgts, f.targets)
+			gSeqFans[i] = seqFanout{
+				driver:  f.driver,
+				targets: tgts,
+			}
+		}
+	}
+	var gBuses []*BusStrip
+	var busToMaster []bool
+	var busDestBuses [][]int
+	var busStages [][]*StereoStage
+	var busBufL [][]float32
+	var busBufR [][]float32
+	if len(b.buses) > 0 {
+		gBuses = make([]*BusStrip, len(b.buses))
+		copy(gBuses, b.buses)
+		busToMaster = make([]bool, len(b.buses))
+		busDestBuses = make([][]int, len(b.buses))
+		busStages = make([][]*StereoStage, len(b.buses))
+		busBufL = make([][]float32, len(b.buses))
+		busBufR = make([][]float32, len(b.buses))
+		for i, bus := range b.buses {
+			busToMaster[i] = bus.ToMaster
+			if len(bus.DestBuses) > 0 {
+				cpDest := make([]int, len(bus.DestBuses))
+				copy(cpDest, bus.DestBuses)
+				busDestBuses[i] = cpDest
+			}
+			if len(bus.Stages) > 0 {
+				// Copy only the slice header/backing array while preserving caller *StereoStage
+				// pointers so live GainRamp/PanRamp state carries across SwapGraph without clicks.
+				cpStages := make([]*StereoStage, len(bus.Stages))
+				copy(cpStages, bus.Stages)
+				busStages[i] = cpStages
+			}
+			busBufL[i] = make([]float32, b.maxBlock)
+			busBufR[i] = make([]float32, b.maxBlock)
+		}
+	}
 
 	return &Graph{
 		maxBlock:             b.maxBlock,
-		sources:              b.sources,
-		sideTaps:             b.sideTaps,
+		wantMonoCap:          wantMonoCap,
+		wantOverflowCap:      wantOverflowCap,
+		sources:              gSources,
+		sideTaps:             gSideTaps,
 		sideTapSlots:         sideTapSlots,
+		channelSlots:         channelSlots,
+		emitterSlots:         emitterSlots,
+		emitterRouted:        emitterRouted,
+		emitterSrcComparable: emitterSrcComparable,
 		sourceSlots:          sourceSlots,
-		seqFans:              b.seqFans,
-		channels:             b.channels,
-		emitters:             b.emitters,
-		buses:                b.buses,
+		seqFans:              gSeqFans,
+		channels:             gChannels,
+		emitters:             gEmitters,
+		buses:                gBuses,
+		busToMaster:          busToMaster,
+		busDestBuses:         busDestBuses,
+		busStages:            busStages,
+		busBufL:              busBufL,
+		busBufR:              busBufR,
 		masterTarget:         b.masterTarget,
 		masterGain:           NewGainRampFrom(b.masterCurGain, b.masterGain, false),
 		masterMeter:          b.masterMeter,
@@ -491,8 +635,25 @@ type Engine struct {
 	sessionHistEpoch   [sessionHistoryCap]atomic.Uint64
 	masterMeter        *AtomicMeter
 
-	// Render-owner listener state (updated via EventParam targeting ListenerTarget):
-	listener spatial.Listener
+	// Control-side stream cache high-water marks (serialized by swapMu) and atomic
+	// handoff to the render owner so SwapGraph between Render and RenderStream
+	// preserves rendered emitter mono caches across topology swaps with 0 allocs:
+	allocStreamSlots  int
+	allocMonoCap      int
+	allocOverflowCap  int
+	allocMasterChunks int
+	pendingStreamBank atomic.Pointer[streamRenderBank]
+
+	// Render-owner listener state, emitter stream cache bank, per-chunk master ramps,
+	// and monotonic chunk step counter:
+	listener         spatial.Listener
+	streamBank       []emitterCacheSlot
+	streamBankCount  int
+	masterChunks     []masterChunkRamp
+	masterChunkCount int
+	masterFinalGain  GainRamp
+	inMasterRender   atomic.Int32
+	renderStep       atomic.Uint64
 }
 
 // Config configures a new Engine.
@@ -513,10 +674,12 @@ func New(cfg Config) *Engine {
 	gb.SetMaster(0, 1.0, mm)
 
 	e := &Engine{
-		sampleRate:  sr,
-		events:      ring.NewEventMerger(cfg.EventHeapCap),
-		masterMeter: mm,
-		listener:    spatial.DefaultListener(),
+		sampleRate:        sr,
+		events:            ring.NewEventMerger(cfg.EventHeapCap),
+		masterMeter:       mm,
+		allocMasterChunks: maxRecordedMasterChunks,
+		listener:          spatial.DefaultListener(),
+		masterChunks:      make([]masterChunkRamp, maxRecordedMasterChunks),
 	}
 	e.externalSpatial.Store(cfg.ExternalSpatial)
 	e.graphPtr.Store(gb.Build())
@@ -532,6 +695,12 @@ func (e *Engine) MasterMeter() *AtomicMeter { return e.masterMeter }
 // Render or RenderStream calls still observing the previous *Graph to complete,
 // and returns the previous *Graph so the caller can safely release or recycle
 // its underlying sources off the render path.
+//
+// If SwapGraph occurs after Engine.Render(start, ...) and before
+// Engine.RenderStream(id, start, ...) for the same callback block, surviving
+// emitters with matching (StreamID, SourceNode) continue to serve that block's
+// pre-spatialized mono signal from Engine's rendered stream cache without
+// re-evaluating SourceNode.RenderStereo.
 // If next contains post-emitter DSP stages, ExternalSpatial is automatically cleared.
 func (e *Engine) SwapGraph(next *Graph) *Graph {
 	if next != nil && next.masterMeter == nil {
@@ -542,6 +711,41 @@ func (e *Engine) SwapGraph(next *Graph) *Graph {
 	}
 	e.swapMu.Lock()
 	defer e.swapMu.Unlock()
+
+	if next != nil && len(next.emitters) > 0 {
+		needSlots := max(e.allocStreamSlots, len(next.emitters))
+		needMono := max(e.allocMonoCap, next.wantMonoCap)
+		needOver := max(e.allocOverflowCap, next.wantOverflowCap)
+		minBlk := max(next.maxBlock, 1)
+		needMaster := max(e.allocMasterChunks, (needMono+needOver+minBlk-1)/minBlk+maxRecordedMasterChunks)
+		if needSlots > e.allocStreamSlots || needMono > e.allocMonoCap || needOver > e.allocOverflowCap || needMaster > e.allocMasterChunks {
+			slots := make([]emitterCacheSlot, needSlots)
+			for i := range slots {
+				slots[i].monoBuf = make([]float32, needMono)
+				slots[i].overflowBuf = make([]float32, needOver)
+			}
+			bank := &streamRenderBank{
+				slots:        slots,
+				masterChunks: make([]masterChunkRamp, needMaster),
+			}
+			e.allocStreamSlots = needSlots
+			e.allocMonoCap = needMono
+			e.allocOverflowCap = needOver
+			e.allocMasterChunks = needMaster
+			e.pendingStreamBank.Store(bank)
+		}
+	}
+
+	cur := e.graphPtr.Load()
+	if next != nil && cur != next {
+		for _, src := range next.sources {
+			forEachSourceRecorder(src, 0, func(rec graphDetachRecorder) {
+				if !graphContainsRecorder(cur, rec.graphDetachTarget()) {
+					rec.recordGraphAttach(e)
+				}
+			})
+		}
+	}
 
 	old := e.graphPtr.Swap(next)
 	if old == nil || old == next {
@@ -556,7 +760,48 @@ func (e *Engine) SwapGraph(next *Graph) *Graph {
 	for e.renderActive[curEpoch].Load() > 0 {
 		runtime.Gosched()
 	}
+	for _, src := range old.sources {
+		forEachSourceRecorder(src, 0, func(rec graphDetachRecorder) {
+			if !graphContainsRecorder(next, rec.graphDetachTarget()) {
+				rec.recordGraphDetach(e)
+			}
+		})
+	}
 	return old
+}
+
+const maxCompositeUnwrapDepth = 8
+
+func forEachSourceRecorder(src SourceNode, depth int, fn func(graphDetachRecorder)) {
+	if src == nil || depth > maxCompositeUnwrapDepth {
+		return
+	}
+	if rec, ok := src.(graphDetachRecorder); ok && rec.graphDetachTarget() != nil {
+		fn(rec)
+	}
+	if comp, ok := src.(CompositeSource); ok {
+		for _, child := range comp.WrappedSources() {
+			forEachSourceRecorder(child, depth+1, fn)
+		}
+	}
+}
+
+func graphContainsRecorder(g *Graph, target any) bool {
+	if g == nil || target == nil {
+		return false
+	}
+	found := false
+	for _, src := range g.sources {
+		forEachSourceRecorder(src, 0, func(rec graphDetachRecorder) {
+			if rec.graphDetachTarget() == target {
+				found = true
+			}
+		})
+		if found {
+			return true
+		}
+	}
+	return false
 }
 
 // ActiveGraph returns the currently active *Graph.
@@ -651,6 +896,8 @@ func (e *Engine) RUnlockSession() { e.sessionMu.RUnlock() }
 func (e *Engine) ResetSession() {
 	e.sessionMu.Lock()
 	defer e.sessionMu.Unlock()
+	e.swapMu.Lock()
+	defer e.swapMu.Unlock()
 
 	ended := e.lastRenderEnd.Load()
 	ep := e.sessionEpoch.Load()
@@ -686,11 +933,6 @@ func (e *Engine) ResetSession() {
 		for _, em := range g.emitters {
 			em.Panner.Reset()
 			em.PreGain.Snap()
-			em.hasCached = false
-			em.cachedLen = 0
-			em.hasOverflowCached = false
-			em.overflowCachedLen = 0
-			em.hasOverflow = false
 		}
 		e.events.Poll()
 		for {
@@ -725,13 +967,24 @@ func (e *Engine) ResetSession() {
 			ch.Gain.Snap()
 			ch.Pan.Snap()
 		}
-		for _, bus := range g.buses {
+		for i, bus := range g.buses {
 			bus.Gain.Snap()
-			for _, st := range bus.Stages {
-				st.Snap()
+			if i < len(g.busStages) {
+				for _, st := range g.busStages[i] {
+					st.Snap()
+				}
 			}
 		}
 	}
+	if nb := e.pendingStreamBank.Swap(nil); nb != nil {
+		e.streamBank = nb.slots
+		e.masterChunks = nb.masterChunks
+	}
+	for i := range e.streamBank {
+		e.streamBank[i].reset()
+	}
+	e.streamBankCount = 0
+	e.masterChunkCount = 0
 	e.events.Reset()
 }
 
@@ -745,17 +998,31 @@ func (e *Engine) Render(start uint64, left, right []float32) {
 	ep := e.renderEpoch.Load() & 1
 	e.renderActive[ep].Add(1)
 	defer e.renderActive[ep].Add(-1)
+	e.inMasterRender.Add(1)
+	defer e.inMasterRender.Add(-1)
 
 	g := e.graphPtr.Load()
+	if nb := e.pendingStreamBank.Swap(nil); nb != nil {
+		e.streamBank = nb.slots
+		e.masterChunks = nb.masterChunks
+	}
+	for i := 0; i < e.streamBankCount && i < len(e.streamBank); i++ {
+		e.streamBank[i].reset()
+	}
+	e.streamBankCount = 0
+	e.masterChunkCount = 0
 	if g == nil {
 		clear(left[:total])
 		clear(right[:total])
+		e.renderStep.Add(1)
 		e.lastRenderEnd.Store(start + uint64(total))
 		return
 	}
+	e.streamBankCount = min(len(g.emitters), len(e.streamBank))
 
 	e.events.Poll()
 	extSpatial := e.externalSpatial.Load() && !g.hasPostEmitterStages
+	sessEpoch := e.sessionEpoch.Load()
 
 	for off := 0; off < total; {
 		chunk := total - off
@@ -775,10 +1042,57 @@ func (e *Engine) Render(start uint64, left, right []float32) {
 			e.dispatchEvent(g, ev)
 		}
 
-		e.renderGraphChunk(g, BlockCtx{Start: subStart, Frames: chunk}, off, extSpatial, left[off:off+chunk], right[off:off+chunk])
+		e.recordMasterChunk(subStart, chunk, g.masterGain)
+
+		step := e.renderStep.Add(1)
+		e.renderGraphChunk(g, sessEpoch, step, BlockCtx{
+			Start:      subStart,
+			Frames:     chunk,
+			eng:        e,
+			sessEpoch:  sessEpoch,
+			renderStep: step,
+		}, off, extSpatial, left[off:off+chunk], right[off:off+chunk])
 		off += chunk
 	}
+	e.masterFinalGain = g.masterGain
 	e.lastRenderEnd.Store(start + uint64(total))
+}
+
+func (e *Engine) recordMasterChunk(subStart uint64, frames int, g GainRamp) {
+	if frames <= 0 || len(e.masterChunks) == 0 {
+		return
+	}
+	tgt := g.target
+	if g.muted {
+		tgt = 0
+	}
+	cur := g.cur
+	if !g.initialized {
+		cur = tgt
+	}
+	if cur == tgt && e.masterChunkCount > 0 {
+		prev := &e.masterChunks[e.masterChunkCount-1]
+		prevTgt := prev.gain.target
+		if prev.gain.muted {
+			prevTgt = 0
+		}
+		prevCur := prev.gain.cur
+		if !prev.gain.initialized {
+			prevCur = prevTgt
+		}
+		if prevCur == prevTgt && prevTgt == tgt && prev.start+uint64(prev.frames) == subStart {
+			prev.frames += frames
+			return
+		}
+	}
+	if e.masterChunkCount < len(e.masterChunks) {
+		e.masterChunks[e.masterChunkCount] = masterChunkRamp{
+			start:  subStart,
+			frames: frames,
+			gain:   g,
+		}
+		e.masterChunkCount++
+	}
 }
 
 func (e *Engine) dispatchEvent(g *Graph, ev ntaudio.Event) {
@@ -887,8 +1201,10 @@ func (e *Engine) applyGraphParam(g *Graph, ev ntaudio.Event) {
 				bus.Gain.SetMuted(ev.Value >= 0.5)
 			}
 		}
-		for j := 0; j < len(bus.Stages); j++ {
-			bus.Stages[j].ApplyParam(ev)
+		if i < len(g.busStages) {
+			for j := 0; j < len(g.busStages[i]); j++ {
+				g.busStages[i][j].ApplyParam(ev)
+			}
 		}
 	}
 	for i := 0; i < len(g.sources); i++ {
@@ -949,19 +1265,11 @@ func (g *Graph) evalSource(slotIdx int, src SourceNode, ctx BlockCtx, dstL, dstR
 	src.RenderStereo(ctx, dstL, dstR)
 }
 
-func (e *Engine) renderGraphChunk(g *Graph, ctx BlockCtx, chunkOffset int, extSpatial bool, outL, outR []float32) {
+func (e *Engine) renderGraphChunk(g *Graph, sessEpoch, renderStep uint64, ctx BlockCtx, chunkOffset int, extSpatial bool, outL, outR []float32) {
 	n := ctx.Frames
 	if chunkOffset == 0 {
 		for i := 0; i < len(g.sourceSlots); i++ {
 			g.sourceSlots[i].reset()
-		}
-		for i := 0; i < len(g.emitters); i++ {
-			em := g.emitters[i]
-			em.hasCached = false
-			em.cachedLen = 0
-			em.hasOverflowCached = false
-			em.overflowCachedLen = 0
-			em.hasOverflow = false
 		}
 	}
 	if len(g.seqFans) > 0 {
@@ -969,13 +1277,13 @@ func (e *Engine) renderGraphChunk(g *Graph, ctx BlockCtx, chunkOffset int, extSp
 		for i := 0; i < len(g.seqFans); i++ {
 			fan := g.seqFans[i]
 			if fan.driver != nil {
-				fan.driver.stepChunk(ctx.Start, subEnd, fan.targets)
+				fan.driver.stepChunk(e, sessEpoch, renderStep, ctx.Start, subEnd, fan.targets)
 			}
 		}
 	}
 	for i := 0; i < len(g.buses); i++ {
-		clear(g.buses[i].bufL[:n])
-		clear(g.buses[i].bufR[:n])
+		clear(g.busBufL[i][:n])
+		clear(g.busBufR[i][:n])
 	}
 
 	sL := g.scratchL[:n]
@@ -989,14 +1297,17 @@ func (e *Engine) renderGraphChunk(g *Graph, ctx BlockCtx, chunkOffset int, extSp
 		}
 		clear(sL)
 		clear(sR)
-		g.evalSource(ch.sourceSlot, ch.Source, ctx, sL, sR, true)
+		chSlot := -1
+		if i < len(g.channelSlots) {
+			chSlot = g.channelSlots[i]
+		}
+		g.evalSource(chSlot, ch.Source, ctx, sL, sR, true)
 		ch.Gain.ProcessStereo(sL, sR)
 		ch.Pan.ProcessStereo(sL, sR)
 		ch.Meter.ObserveStereo(sL, sR)
 
-		bus := g.buses[ch.BusIndex]
-		bL := bus.bufL[:n]
-		bR := bus.bufR[:n]
+		bL := g.busBufL[ch.BusIndex][:n]
+		bR := g.busBufR[ch.BusIndex][:n]
 		for k := 0; k < n; k++ {
 			bL[k] += sL[k]
 			bR[k] += sR[k]
@@ -1006,15 +1317,19 @@ func (e *Engine) renderGraphChunk(g *Graph, ctx BlockCtx, chunkOffset int, extSp
 	// 2. Spatial emitters: Source -> downmix mono -> PreGain -> monoBuf -> (if !extSpatial: Panner -> Bus):
 	for i := 0; i < len(g.emitters); i++ {
 		em := g.emitters[i]
+		ec := &e.streamBank[i]
+		monoCap := min(g.wantMonoCap, len(ec.monoBuf))
+		overCap := min(g.wantOverflowCap, len(ec.overflowBuf))
+		monoCache := ec.monoBuf[:monoCap]
+		overCache := ec.overflowBuf[:overCap]
 		preGainBeforeChunk := em.PreGain
-		masterGainBeforeChunk := g.masterGain
 		var mono []float32
 		inPlaceMonoBuf := false
-		if chunkOffset == 0 && n <= len(em.monoBuf) {
-			mono = em.monoBuf[:n]
+		if chunkOffset == 0 && n <= monoCap {
+			mono = monoCache[:n]
 			inPlaceMonoBuf = true
-		} else if em.hasCached && em.cachedLen+n <= len(em.monoBuf) && em.cachedStart+uint64(em.cachedLen) == ctx.Start {
-			mono = em.monoBuf[em.cachedLen : em.cachedLen+n]
+		} else if ec.hasCached && ec.cachedLen+n <= monoCap && ec.cachedStart+uint64(ec.cachedLen) == ctx.Start {
+			mono = monoCache[ec.cachedLen : ec.cachedLen+n]
 			inPlaceMonoBuf = true
 		} else {
 			mono = g.scratchM[:n]
@@ -1024,74 +1339,75 @@ func (e *Engine) renderGraphChunk(g *Graph, ctx BlockCtx, chunkOffset int, extSp
 		} else {
 			clear(sL)
 			clear(sR)
-			g.evalSource(em.sourceSlot, em.Source, ctx, sL, sR, true)
+			emSlot := -1
+			if i < len(g.emitterSlots) {
+				emSlot = g.emitterSlots[i]
+			}
+			g.evalSource(emSlot, em.Source, ctx, sL, sR, true)
 			for k := 0; k < n; k++ {
 				mono[k] = 0.5 * (sL[k] + sR[k])
 			}
 			em.PreGain.ProcessMono(mono)
 		}
 		em.Meter.ObserveMonoScaled(mono, em.Params.Sanitized().Gain)
-		if extSpatial {
-			if !em.RoutedToMaster {
-				clear(mono)
-			} else {
-				g.masterGain.ApplyMonoNonAdvancing(mono)
-			}
+		if chunkOffset == 0 {
+			ec.streamID = em.StreamID
+			ec.target = em.Target
+			ec.source = em.Source
+			ec.sourceComparable = i < len(g.emitterSrcComparable) && g.emitterSrcComparable[i]
+			ec.sessEpoch = sessEpoch
 		}
 		if inPlaceMonoBuf {
 			if chunkOffset == 0 {
-				em.cachedStart = ctx.Start
-				em.cachedLen = n
-				em.hasCached = true
+				ec.cachedStart = ctx.Start
+				ec.cachedLen = n
+				ec.hasCached = true
 			} else {
-				em.cachedLen += n
+				ec.cachedLen += n
 			}
 		} else {
 			cachedHere := 0
-			if chunkOffset == 0 && len(em.monoBuf) > 0 {
-				cachedHere = min(n, len(em.monoBuf))
-				copy(em.monoBuf[:cachedHere], mono[:cachedHere])
-				em.cachedStart = ctx.Start
-				em.cachedLen = cachedHere
-				em.hasCached = true
-			} else if em.hasCached && em.cachedLen < len(em.monoBuf) && em.cachedStart+uint64(em.cachedLen) == ctx.Start {
-				cachedHere = min(n, len(em.monoBuf)-em.cachedLen)
-				copy(em.monoBuf[em.cachedLen:em.cachedLen+cachedHere], mono[:cachedHere])
-				em.cachedLen += cachedHere
+			if chunkOffset == 0 && monoCap > 0 {
+				cachedHere = min(n, monoCap)
+				copy(monoCache[:cachedHere], mono[:cachedHere])
+				ec.cachedStart = ctx.Start
+				ec.cachedLen = cachedHere
+				ec.hasCached = true
+			} else if ec.hasCached && ec.cachedLen < monoCap && ec.cachedStart+uint64(ec.cachedLen) == ctx.Start {
+				cachedHere = min(n, monoCap-ec.cachedLen)
+				copy(monoCache[ec.cachedLen:ec.cachedLen+cachedHere], mono[:cachedHere])
+				ec.cachedLen += cachedHere
 			}
 			overHere := 0
-			if rem := n - cachedHere; rem > 0 && len(em.overflowBuf) > 0 {
+			if rem := n - cachedHere; rem > 0 && overCap > 0 {
 				remStart := ctx.Start + uint64(cachedHere)
-				if !em.hasOverflowCached {
-					overHere = min(rem, len(em.overflowBuf))
-					copy(em.overflowBuf[:overHere], mono[cachedHere:cachedHere+overHere])
-					em.overflowCachedStart = remStart
-					em.overflowCachedLen = overHere
-					em.hasOverflowCached = true
-				} else if em.overflowCachedLen < len(em.overflowBuf) && em.overflowCachedStart+uint64(em.overflowCachedLen) == remStart {
-					overHere = min(rem, len(em.overflowBuf)-em.overflowCachedLen)
-					copy(em.overflowBuf[em.overflowCachedLen:em.overflowCachedLen+overHere], mono[cachedHere:cachedHere+overHere])
-					em.overflowCachedLen += overHere
+				if !ec.hasOverflowCached {
+					overHere = min(rem, overCap)
+					copy(overCache[:overHere], mono[cachedHere:cachedHere+overHere])
+					ec.overflowCachedStart = remStart
+					ec.overflowCachedLen = overHere
+					ec.hasOverflowCached = true
+				} else if ec.overflowCachedLen < overCap && ec.overflowCachedStart+uint64(ec.overflowCachedLen) == remStart {
+					overHere = min(rem, overCap-ec.overflowCachedLen)
+					copy(overCache[ec.overflowCachedLen:ec.overflowCachedLen+overHere], mono[cachedHere:cachedHere+overHere])
+					ec.overflowCachedLen += overHere
 				}
 			}
 			if consumed := cachedHere + overHere; consumed < n {
-				if !em.hasOverflow {
-					em.hasOverflow = true
-					em.overflowStart = ctx.Start + uint64(consumed)
-					em.overflowPreGain = preGainBeforeChunk
-					em.overflowMasterGain = masterGainBeforeChunk
+				if !ec.hasOverflow {
+					ec.hasOverflow = true
+					ec.overflowStart = ctx.Start + uint64(consumed)
+					ec.overflowPreGain = preGainBeforeChunk
 					if consumed > 0 {
-						em.overflowPreGain.AdvanceFrames(consumed)
-						em.overflowMasterGain.AdvanceFrames(consumed)
+						ec.overflowPreGain.AdvanceFrames(consumed)
 					}
 				}
-				em.overflowEnd = ctx.Start + uint64(n)
+				ec.overflowEnd = ctx.Start + uint64(n)
 			}
 		}
 
 		if !extSpatial {
-			bus := g.buses[em.BusIndex]
-			em.Panner.ProcessMix(mono, bus.bufL[:n], bus.bufR[:n], e.listener, em.Params)
+			em.Panner.ProcessMix(mono, g.busBufL[em.BusIndex][:n], g.busBufR[em.BusIndex][:n], e.listener, em.Params)
 		}
 	}
 
@@ -1115,22 +1431,22 @@ func (e *Engine) renderGraphChunk(g *Graph, ctx BlockCtx, chunkOffset int, extSp
 	clear(outR)
 	for i := 0; i < len(g.buses); i++ {
 		bus := g.buses[i]
-		bL := bus.bufL[:n]
-		bR := bus.bufR[:n]
+		bL := g.busBufL[i][:n]
+		bR := g.busBufR[i][:n]
 		bus.Gain.ProcessStereo(bL, bR)
-		for j := 0; j < len(bus.Stages); j++ {
-			bus.Stages[j].ProcessStereo(bL, bR)
+		for j := 0; j < len(g.busStages[i]); j++ {
+			g.busStages[i][j].ProcessStereo(bL, bR)
 		}
 		bus.Meter.ObserveStereo(bL, bR)
-		for _, d := range bus.DestBuses {
-			dL := g.buses[d].bufL[:n]
-			dR := g.buses[d].bufR[:n]
+		for _, d := range g.busDestBuses[i] {
+			dL := g.busBufL[d][:n]
+			dR := g.busBufR[d][:n]
 			for k := 0; k < n; k++ {
 				dL[k] += bL[k]
 				dR[k] += bR[k]
 			}
 		}
-		if bus.ToMaster {
+		if g.busToMaster[i] {
 			for k := 0; k < n; k++ {
 				outL[k] += bL[k]
 				outR[k] += bR[k]
@@ -1151,6 +1467,24 @@ func (e *Engine) renderGraphChunk(g *Graph, ctx BlockCtx, chunkOffset int, extSp
 
 // RenderStream fills mono with the pre-spatialization mono signal of emitter
 // stream id for [start, start+len(mono)). Allocates zero heap memory.
+//
+// Ordering & SwapGraph contracts:
+//   - Standard host order: call Engine.Render(start, left, right) before
+//     RenderStream(id, start, mono) for each block so queued Engine events,
+//     SequencerDriver fanouts, smoothed PreGain/masterGain ramps, and Engine's
+//     per-stream mono cache are evaluated once per block for all SourceNode types.
+//   - Mid-block SwapGraph: if SwapGraph(next) runs between Render(start, ...)
+//     and RenderStream(id, start, ...), surviving emitters with matching
+//     (StreamID, SourceNode) are served from Engine's rendered stream cache
+//     without re-evaluating SourceNode.RenderStereo; emitters removed or
+//     unrouted in next immediately output silence.
+//   - Standalone / RenderStream-first fallback: calling RenderStream without or
+//     ahead of Render evaluates the emitter's SourceNode directly using current
+//     non-advancing gain snapshots. Because Engine event dispatch and
+//     SequencerDriver fan-outs run during Engine.Render, calling RenderStream
+//     ahead of Render is not supported for SequencerDriver fan-out targets;
+//     non-fanout InstrumentSource and PCMSourceNode emitters share that
+//     fallback block with an immediately following Engine.Render in the same session.
 func (e *Engine) RenderStream(id ntaudio.StreamID, start uint64, mono []float32) {
 	n := len(mono)
 	if n == 0 {
@@ -1165,64 +1499,99 @@ func (e *Engine) RenderStream(id ntaudio.StreamID, start uint64, mono []float32)
 		clear(mono)
 		return
 	}
+	sessEpoch := e.sessionEpoch.Load()
+	extSpatial := e.externalSpatial.Load() && !g.hasPostEmitterStages
 	for i := 0; i < len(g.emitters); i++ {
 		em := g.emitters[i]
 		if em.StreamID != id {
 			continue
 		}
-		off := 0
-		if em.hasCached && start >= em.cachedStart {
-			rel := start - em.cachedStart
-			if rel < uint64(em.cachedLen) {
-				cacheOff := int(rel)
-				hit := min(n, em.cachedLen-cacheOff)
-				copy(mono[:hit], em.monoBuf[cacheOff:cacheOff+hit])
-				if hit == n {
-					return
+		routedToMaster := g.emitterRouted[i]
+		if em.Source == nil || (extSpatial && !routedToMaster) {
+			clear(mono)
+			return
+		}
+		emComparable := i < len(g.emitterSrcComparable) && g.emitterSrcComparable[i]
+		var ec *emitterCacheSlot
+		matchesSlot := func(cand *emitterCacheSlot) bool {
+			if cand.streamID != id || cand.sessEpoch != sessEpoch {
+				return false
+			}
+			if emComparable && cand.sourceComparable {
+				return cand.source == em.Source
+			}
+			return !emComparable && !cand.sourceComparable && cand.target == em.Target
+		}
+		if i < e.streamBankCount && i < len(e.streamBank) && matchesSlot(&e.streamBank[i]) {
+			ec = &e.streamBank[i]
+		} else {
+			limit := min(e.streamBankCount, len(e.streamBank))
+			for j := 0; j < limit; j++ {
+				if matchesSlot(&e.streamBank[j]) {
+					ec = &e.streamBank[j]
+					break
 				}
-				off = hit
 			}
 		}
-		if em.hasOverflowCached && start+uint64(off) >= em.overflowCachedStart {
-			rel := (start + uint64(off)) - em.overflowCachedStart
-			if rel < uint64(em.overflowCachedLen) {
-				overOff := int(rel)
-				hit := min(n-off, em.overflowCachedLen-overOff)
-				copy(mono[off:off+hit], em.overflowBuf[overOff:overOff+hit])
-				off += hit
-				if off == n {
-					return
+		off := 0
+		if ec != nil {
+			if ec.hasCached && start >= ec.cachedStart {
+				rel := start - ec.cachedStart
+				if rel < uint64(ec.cachedLen) {
+					cacheOff := int(rel)
+					hit := min(n, ec.cachedLen-cacheOff)
+					copy(mono[:hit], ec.monoBuf[cacheOff:cacheOff+hit])
+					off = hit
 				}
+			}
+			if off < n && ec.hasOverflowCached && start+uint64(off) >= ec.overflowCachedStart {
+				rel := (start + uint64(off)) - ec.overflowCachedStart
+				if rel < uint64(ec.overflowCachedLen) {
+					overOff := int(rel)
+					hit := min(n-off, ec.overflowCachedLen-overOff)
+					copy(mono[off:off+hit], ec.overflowBuf[overOff:overOff+hit])
+					off += hit
+				}
+			}
+			if off > 0 && extSpatial {
+				applyMasterChunks(mono[:off], start, e.masterChunks[:e.masterChunkCount], e.masterFinalGain)
+			}
+			if off == n {
+				return
 			}
 		}
 		// Standalone fallback if RenderStream was called directly or beyond monoBuf + overflowBuf:
-		extSpatial := e.externalSpatial.Load() && !g.hasPostEmitterStages
-		if em.Source == nil || (extSpatial && !em.RoutedToMaster) {
-			clear(mono[off:])
-			return
+		emSlot := -1
+		if i < len(g.emitterSlots) {
+			emSlot = g.emitterSlots[i]
 		}
 		preG := em.PreGain
-		masG := g.masterGain
-		inOverflow := em.hasOverflow && start+uint64(off) >= em.overflowStart && start+uint64(off) < em.overflowEnd
+		inOverflow := ec != nil && ec.hasOverflow && start+uint64(off) >= ec.overflowStart && start+uint64(off) < ec.overflowEnd
 		if inOverflow {
-			preG = em.overflowPreGain
-			masG = em.overflowMasterGain
-			if skip := (start + uint64(off)) - em.overflowStart; skip > 0 {
+			preG = ec.overflowPreGain
+			if skip := (start + uint64(off)) - ec.overflowStart; skip > 0 {
 				preG.AdvanceFrames(int(skip))
-				masG.AdvanceFrames(int(skip))
 			}
 		}
+		curStep := e.renderStep.Load()
 		for off < n {
 			chunk := min(n-off, g.maxBlock)
-			if em.hasCached && start+uint64(off) >= em.cachedStart {
-				remInBlock := g.maxBlock - int(((start+uint64(off))-em.cachedStart)%uint64(g.maxBlock))
+			if ec != nil && ec.hasCached && start+uint64(off) >= ec.cachedStart {
+				remInBlock := g.maxBlock - int(((start+uint64(off))-ec.cachedStart)%uint64(g.maxBlock))
 				chunk = min(chunk, remInBlock)
 			}
 			sL := g.scratchL[:chunk]
 			sR := g.scratchR[:chunk]
 			clear(sL)
 			clear(sR)
-			g.evalSource(em.sourceSlot, em.Source, BlockCtx{Start: start + uint64(off), Frames: chunk}, sL, sR, false)
+			g.evalSource(emSlot, em.Source, BlockCtx{
+				Start:          start + uint64(off),
+				Frames:         chunk,
+				eng:            e,
+				sessEpoch:      sessEpoch,
+				renderStep:     curStep,
+				streamFallback: true,
+			}, sL, sR, false)
 			dst := mono[off : off+chunk]
 			for k := 0; k < chunk; k++ {
 				dst[k] = 0.5 * (sL[k] + sR[k])
@@ -1232,13 +1601,12 @@ func (e *Engine) RenderStream(id ntaudio.StreamID, start uint64, mono []float32)
 			if inOverflow {
 				preG.ProcessMono(dst)
 				if extSpatial {
-					masG.ApplyMonoNonAdvancing(dst)
-					masG.AdvanceFrames(chunk)
+					applyMasterChunks(dst, start+uint64(off), e.masterChunks[:e.masterChunkCount], e.masterFinalGain)
 				}
 			} else {
 				preG.ApplyMonoNonAdvancing(dst)
 				if extSpatial {
-					masG.ApplyMonoNonAdvancing(dst)
+					g.masterGain.ApplyMonoNonAdvancing(dst)
 				}
 			}
 			off += chunk
@@ -1246,4 +1614,82 @@ func (e *Engine) RenderStream(id ntaudio.StreamID, start uint64, mono []float32)
 		return
 	}
 	clear(mono)
+}
+
+func applyMasterChunks(dst []float32, dstStart uint64, chunks []masterChunkRamp, finalGain GainRamp) {
+	n := len(dst)
+	if n == 0 {
+		return
+	}
+	if len(chunks) == 0 {
+		finalGain.ApplyMonoNonAdvancing(dst)
+		return
+	}
+	dstEnd := dstStart + uint64(n)
+	lo, hi := 0, len(chunks)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		ch := chunks[mid]
+		if ch.start+uint64(ch.frames) <= dstStart {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	for cIdx := lo; cIdx < len(chunks); cIdx++ {
+		ch := chunks[cIdx]
+		if ch.start >= dstEnd {
+			break
+		}
+		if ch.frames <= 0 {
+			continue
+		}
+		chEnd := ch.start + uint64(ch.frames)
+		if chEnd <= dstStart {
+			continue
+		}
+		ovStart := max(dstStart, ch.start)
+		ovEnd := min(dstEnd, chEnd)
+		dstOff := int(ovStart - dstStart)
+		dstLen := int(ovEnd - ovStart)
+		subOff := int(ovStart - ch.start)
+		applyGainRampSubRange(dst[dstOff:dstOff+dstLen], subOff, ch.frames, ch.gain)
+	}
+	lastEnd := chunks[len(chunks)-1].start + uint64(chunks[len(chunks)-1].frames)
+	if dstEnd > lastEnd {
+		tailStart := max(dstStart, lastEnd)
+		dstOff := int(tailStart - dstStart)
+		finalGain.ApplyMonoNonAdvancing(dst[dstOff:])
+	}
+}
+
+func applyGainRampSubRange(dst []float32, subOff, chunkFrames int, g GainRamp) {
+	if len(dst) == 0 {
+		return
+	}
+	tgt := g.target
+	if g.muted {
+		tgt = 0
+	}
+	cur := g.cur
+	if !g.initialized {
+		cur = tgt
+	}
+	if cur == tgt || chunkFrames <= 0 {
+		if tgt == 1.0 {
+			return
+		}
+		if tgt == 0 {
+			clear(dst)
+			return
+		}
+		for i := range dst {
+			dst[i] *= tgt
+		}
+		return
+	}
+	step := (tgt - cur) / float32(chunkFrames)
+	for i := range dst {
+		dst[i] *= cur + step*float32(subOff+i+1)
+	}
 }

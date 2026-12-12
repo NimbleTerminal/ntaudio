@@ -54,12 +54,16 @@ type mixerDemo struct {
 	pcmMeter    *engine.AtomicMeter
 	masterMeter *engine.AtomicMeter
 
-	feederMu   sync.Mutex
-	pcmGen     uint64
-	pcmPTS     time.Duration
-	pcmPhase   uint64
-	stopFeeder chan struct{}
-	feederWG   sync.WaitGroup
+	feederMu     sync.Mutex
+	nowFn        func() time.Time
+	pcmGen       uint64
+	pcmPTS       time.Duration
+	pcmPhase     uint64
+	feederPrimed bool
+	feederAnchor time.Time
+	feederSent   uint64
+	stopFeeder   chan struct{}
+	feederWG     sync.WaitGroup
 
 	topoIdx    int
 	swaps      int
@@ -90,25 +94,25 @@ func buildMixerGraph(
 ) *engine.Graph {
 	gb := engine.NewGraphBuilder(engine.DefaultMaxBlockFrames)
 	gb.SetMasterRamp(mixerMasterTarget, fromGain, targetGain, masterMeter)
-	synthBus := gb.AddBus(mixerSynthBusID, "synths", 0.90, synthMeter)
-	pcmBus := gb.AddBus(mixerPCMBusID, "pcm-bed", 0.55, pcmMeter)
+	synthBus := gb.AddBus(mixerSynthBusID, "synths", 0.75, synthMeter)
+	pcmBus := gb.AddBus(mixerPCMBusID, "pcm-bed", 0.38, pcmMeter)
 	gb.AddChannel(201, pcmNode, pcmBus, 1.0, 0.0, nil)
 
 	switch idx {
 	case 1:
 		gb.AddSequencerFanout(driver, []*engine.InstrumentSource{syGrand, syTine})
-		gb.AddChannel(101, syGrand, synthBus, 0.85, -0.65, nil)
-		gb.AddChannel(102, syTine, synthBus, 0.80, +0.65, nil)
+		gb.AddChannel(101, syGrand, synthBus, 0.56, -0.55, nil)
+		gb.AddChannel(102, syTine, synthBus, 0.48, +0.55, nil)
 	case 2:
 		gb.AddSequencerFanout(driver, []*engine.InstrumentSource{syGrand, syPad})
 		em := spatial.DefaultEmitterParams()
 		em.Pos = [3]float32{1.8, 2.4, 0.2}
-		em.Gain = 1.0
+		em.Gain = 0.72
 		gb.AddEmitter(103, 1, syGrand, synthBus, em, nil)
-		gb.AddChannel(104, syPad, synthBus, 0.65, -0.35, nil)
+		gb.AddChannel(104, syPad, synthBus, 0.36, -0.35, nil)
 	default:
 		gb.AddSequencerFanout(driver, []*engine.InstrumentSource{syGrand})
-		gb.AddChannel(100, syGrand, synthBus, 0.90, 0.0, nil)
+		gb.AddChannel(100, syGrand, synthBus, 0.78, 0.0, nil)
 	}
 	return gb.Build()
 }
@@ -169,7 +173,7 @@ func newMixerDemo(sf2Path string, nullBackend bool) (*mixerDemo, error) {
 		SampleRate:     44100,
 		Channels:       2,
 		EngineRate:     ntaudio.SampleRate,
-		JitterBuffer:   80 * time.Millisecond,
+		JitterBuffer:   100 * time.Millisecond,
 		BufferCapacity: 800 * time.Millisecond,
 	})
 	if err != nil {
@@ -184,7 +188,7 @@ func newMixerDemo(sf2Path string, nullBackend bool) (*mixerDemo, error) {
 	synthMeter := &engine.AtomicMeter{}
 	pcmMeter := &engine.AtomicMeter{}
 	masterMeter := &engine.AtomicMeter{}
-	eng.SwapGraph(buildMixerGraph(0, 0.90, 0.90, driver, syGrand, syTine, syPad, pcmNode, synthMeter, pcmMeter, masterMeter))
+	eng.SwapGraph(buildMixerGraph(0, 0.80, 0.80, driver, syGrand, syTine, syPad, pcmNode, synthMeter, pcmMeter, masterMeter))
 
 	host := audiokit.NewHost(nullBackend)
 	m := &mixerDemo{
@@ -206,7 +210,7 @@ func newMixerDemo(sf2Path string, nullBackend bool) (*mixerDemo, error) {
 		stopFeeder:  make(chan struct{}),
 		playing:     true,
 		rate:        1.0,
-		masterGain:  0.90,
+		masterGain:  0.80,
 		width:       92,
 		height:      28,
 		statusLine:  "Engine.SwapGraph + 44.1k PCM stream active — press [p] to hot-swap topology!",
@@ -238,43 +242,129 @@ func (m *mixerDemo) startFeederLoop() {
 	}()
 }
 
-// pumpPCMFeeder synthesizes warm 44.1 kHz stereo C-major fifth/ninth ambient drone
-// chunks with continuous PTS metadata until the PCM jitter buffer holds ~160 ms.
+func (m *mixerDemo) now() time.Time {
+	if m.nowFn != nil {
+		return m.nowFn()
+	}
+	return time.Now()
+}
+
+// pumpPCMFeeder synthesizes a time-paced 44.1 kHz stereo G2/D3/G3 pedal-fifth
+// ambient bed with continuous PTS metadata centered on the 100 ms PCM jitter
+// target so PI drift locks smoothly near 0 ppm without clashing across bars.
 func (m *mixerDemo) pumpPCMFeeder() {
+	m.pumpPCMFeederAt(m.now())
+}
+
+func (m *mixerDemo) pumpPCMFeederAt(now time.Time) {
 	const srcRate = 44100
-	const chunkFrames = 882 // 20 ms @ 44.1 kHz
-	const targetHoldFrames = srcRate / 6
+	const chunkFrames = 882                                              // 20 ms @ 44.1 kHz
+	const jitterHoldFrames = 4410                                        // 100 ms @ 44.1 kHz (matches JitterBuffer)
+	const minHoldFrames = jitterHoldFrames - chunkFrames - chunkFrames/2 // 70 ms low-water floor
+	const targetTroughFrames = jitterHoldFrames - chunkFrames/2          // 90 ms trough before 20 ms chunk write
+	const targetPeakFrames = jitterHoldFrames + chunkFrames/2            // 110 ms peak after 20 ms chunk write (100 ms mean)
+	const maxHoldFrames = jitterHoldFrames + chunkFrames + chunkFrames/2 // 130 ms high-water ceiling
 
 	m.feederMu.Lock()
 	defer m.feederMu.Unlock()
-	if m.pcmSrc.Closed() || m.pcmSrc.Paused() {
+	if m.pcmSrc.Closed() {
+		return
+	}
+	if m.pcmSrc.Paused() {
+		m.feederPrimed = false
+		m.feederAnchor = now
+		m.feederSent = 0
 		return
 	}
 
-	buf := make([]float32, chunkFrames*2)
-	for m.pcmSrc.BufferedFrames() < targetHoldFrames {
-		for i := 0; i < chunkFrames; i++ {
-			t := float64(m.pcmPhase+uint64(i)) / float64(srcRate)
-			lfo := 0.55 + 0.45*math.Sin(2*math.Pi*0.22*t)
-			c3 := math.Sin(2 * math.Pi * 130.8128 * t)
-			g3 := math.Sin(2 * math.Pi * 195.9977 * t)
-			d4 := math.Sin(2 * math.Pi * 293.6648 * t)
-			e4 := math.Sin(2 * math.Pi * 329.6276 * t)
-			left := float32(0.14 * lfo * (0.55*c3 + 0.30*g3 + 0.15*d4))
-			right := float32(0.14 * lfo * (0.55*c3 + 0.25*g3 + 0.20*e4))
-			buf[i*2] = left
-			buf[i*2+1] = right
+	writeChunks := func(count int) int {
+		if count <= 0 {
+			return 0
 		}
-		accepted, err := m.pcmSrc.WriteFloat32(buf, pcm.ChunkMeta{
-			Generation: m.pcmGen,
-			PTS:        m.pcmPTS,
-		})
-		if err != nil || !accepted {
-			return
+		buf := make([]float32, chunkFrames*2)
+		written := 0
+		for c := 0; c < count; c++ {
+			for i := 0; i < chunkFrames; i++ {
+				t := float64(m.pcmPhase+uint64(i)) / float64(srcRate)
+				lfoL := 0.65 + 0.35*math.Sin(2*math.Pi*0.18*t)
+				lfoR := 0.65 + 0.35*math.Sin(2*math.Pi*0.18*t+1.1)
+				g2 := math.Sin(2 * math.Pi * 97.9989 * t)
+				d3 := math.Sin(2 * math.Pi * 146.8324 * t)
+				g3 := math.Sin(2 * math.Pi * 195.9977 * t)
+				left := float32(0.11 * lfoL * (0.58*g2 + 0.16*d3 + 0.26*g3))
+				right := float32(0.11 * lfoR * (0.58*g2 + 0.20*d3 + 0.22*g3))
+				buf[i*2] = left
+				buf[i*2+1] = right
+			}
+			accepted, err := m.pcmSrc.WriteFloat32(buf, pcm.ChunkMeta{
+				Generation: m.pcmGen,
+				PTS:        m.pcmPTS,
+			})
+			if err != nil || !accepted {
+				return written
+			}
+			m.pcmPhase += chunkFrames
+			m.pcmPTS += 20 * time.Millisecond
+			written++
 		}
-		m.pcmPhase += chunkFrames
-		m.pcmPTS += 20 * time.Millisecond
+		return written
 	}
+
+	// anchorToFill aligns feederAnchor with sub-chunk precision so the 20 ms
+	// write sawtooth stays centered on [90 ms, 110 ms] (100 ms mean -> ~0 ppm drift)
+	// across startup, arbitrary pause/resume instants, and debugger/device stalls.
+	anchorToFill := func() {
+		cur := m.pcmSrc.BufferedFrames()
+		if cur < targetTroughFrames {
+			need := int((jitterHoldFrames - cur + chunkFrames - 1) / chunkFrames)
+			writeChunks(need)
+			cur = m.pcmSrc.BufferedFrames()
+		}
+		m.feederSent = 0
+		if cur < targetPeakFrames {
+			deficit := targetPeakFrames - cur
+			m.feederAnchor = now.Add(-time.Duration(deficit) * time.Second / srcRate)
+		} else {
+			excess := cur - targetPeakFrames
+			m.feederAnchor = now.Add(time.Duration(excess) * time.Second / srcRate)
+		}
+	}
+
+	if !m.feederPrimed {
+		anchorToFill()
+		m.feederPrimed = true
+		return
+	}
+
+	if m.host != nil && !m.host.IsRunning() {
+		m.feederPrimed = false
+		m.feederSent = 0
+		return
+	}
+
+	elapsed := now.Sub(m.feederAnchor)
+	var dueChunks int
+	if elapsed > 0 {
+		wantSent := uint64(elapsed.Seconds() * float64(srcRate))
+		if wantSent >= m.feederSent+chunkFrames {
+			dueChunks = int((wantSent - m.feederSent) / chunkFrames)
+		}
+	}
+	cur := m.pcmSrc.BufferedFrames()
+	projected := cur + uint64(dueChunks)*chunkFrames
+	// Re-anchor near jitterHoldFrames on both low-water drain (e.g. initial output
+	// pump render-ahead burst or underrun recovery) and high-water stall (e.g. pause,
+	// debugger/process suspend, or background tab throttling):
+	if projected < minHoldFrames || cur >= maxHoldFrames || projected > maxHoldFrames {
+		anchorToFill()
+		return
+	}
+	if dueChunks == 0 {
+		return
+	}
+	chunks := min(dueChunks, 8)
+	written := writeChunks(chunks)
+	m.feederSent += uint64(written * chunkFrames)
 }
 
 func MixerMain() {
@@ -336,8 +426,8 @@ func (m *mixerDemo) injectChord() []uint8 {
 	fOn := m.liveFrame()
 	fOff := fOn + ntaudio.DurationToFrames(380*time.Millisecond, ntaudio.SampleRate)
 	for _, k := range v {
-		_ = m.ctrlRing.TryPush(ntaudio.NoteOnEvent(fOn, ntaudio.GlobalTarget, 0, k, 108))
-		_ = m.ctrlRing.TryPush(ntaudio.NoteOffEvent(fOff, ntaudio.GlobalTarget, 0, k, 0))
+		_ = m.ctrlRing.TryPush(ntaudio.NoteOnEvent(fOn, mixerGrandTarget, 0, k, 84))
+		_ = m.ctrlRing.TryPush(ntaudio.NoteOffEvent(fOff, mixerGrandTarget, 0, k, 0))
 	}
 	return v
 }
@@ -378,21 +468,30 @@ func (m *mixerDemo) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.playing = !m.playing
 			if m.playing {
 				m.sq.Play()
+				m.feederMu.Lock()
+				m.feederPrimed = false
+				m.feederSent = 0
 				m.pcmSrc.SetPaused(false)
+				m.feederMu.Unlock()
 				m.pumpPCMFeeder()
 				m.statusLine = "Sequencer + PCM stream → playing"
 			} else {
 				m.sq.Stop()
+				m.feederMu.Lock()
 				m.pcmSrc.SetPaused(true)
+				m.feederPrimed = false
+				m.feederSent = 0
+				m.feederMu.Unlock()
 				m.statusLine = "Sequencer + PCM stream → paused"
 			}
 		case "m":
 			v := m.injectChord()
-			m.statusLine = fmt.Sprintf("Queued sample-accurate chord %v → GlobalTarget", v)
+			m.statusLine = fmt.Sprintf("Queued sample-accurate chord %v → Grand Piano", v)
 		case "f":
 			m.feederMu.Lock()
 			m.pcmGen++
 			m.pcmPTS += 10 * time.Second
+			m.feederPrimed = false
 			newGen := m.pcmGen
 			newPTS := m.pcmPTS
 			m.pcmSrc.Flush(newGen)

@@ -48,6 +48,16 @@ func (r *SPSC[T]) Cap() int {
 	return len(r.buf)
 }
 
+// WriteCount returns the monotonic count of elements ever written to the ring.
+func (r *SPSC[T]) WriteCount() uint64 {
+	return r.write.Load()
+}
+
+// ReadCount returns the monotonic count of elements ever consumed from the ring.
+func (r *SPSC[T]) ReadCount() uint64 {
+	return r.read.Load()
+}
+
 // Len returns the approximate number of elements currently queued.
 func (r *SPSC[T]) Len() int {
 	w := r.write.Load()

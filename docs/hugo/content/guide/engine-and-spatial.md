@@ -28,7 +28,7 @@ eng.SwapGraph(gb.Build())
 ```
 
 - **Zero-click parameter ramps:** Gain (`GainRamp`), stereo pan (`PanRamp`), and spatial azimuth gains interpolate linearly across blocks so parameter jumps never zipper or click.
-- **Dual stereo + per-emitter stream rendering:** `Render` mixes the full stereo master (with soft limiting and `AtomicMeter` telemetry), while `RenderStream(streamID, start, mono)` serves pre-spatialized mono emitter streams from a preallocated cache with zero duplicate synthesis — used on `visionOS` and `iOS` when Apple's `.systemSpatialized` `AVAudioEnvironmentNode` spatializes each emitter in hardware HRTF.
+- **Dual stereo + per-emitter stream rendering:** `Render` mixes the full stereo master (with soft limiting and `AtomicMeter` telemetry), while `RenderStream(streamID, start, mono)` serves pre-spatialized mono emitter streams from `Engine`'s preallocated stream cache with zero duplicate synthesis — used on `visionOS` and `iOS` when Apple's `.systemSpatialized` `AVAudioEnvironmentNode` spatializes each emitter in hardware HRTF. Call `Render(start, left, right)` before `RenderStream(id, start, mono)` each callback cycle (see [Live graph swaps](../live-graphs/#block-evaluation-and-swap-contracts)).
 
 ## Scene coordination & visual taps (`scene`)
 
