@@ -1,0 +1,95 @@
+# Copyright (c) 2026 Neomantra Corp.
+# SPDX-License-Identifier: MIT
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Linux (Go, Race, WASM/Worklet, Demos, Fuzz)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            examples/demos/go.sum
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - uses: go-task/setup-task@v1
+        with:
+          version: 3.x
+
+      - name: Run CI gate
+        run: task ci
+
+      - name: Run fuzz smoke suite
+        run: task fuzz-smoke FUZZTIME=2s
+
+  macos:
+    name: macOS (CoreAudio, Apple Bridges, iOS Sample, Swift)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            examples/demos/go.sum
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - uses: go-task/setup-task@v1
+        with:
+          version: 3.x
+
+      - name: Run Go, WASM, and Demos verification
+        run: |
+          task fmt-check
+          task vet
+          task test
+          task test-race
+          task test-wasm
+          task test-demos
+
+      - name: Build Apple XCFramework, iOS Sample, and Swift tests
+        run: |
+          if xcrun --sdk xros --show-sdk-path >/dev/null 2>&1; then
+            task build-apple-xcframework
+          else
+            mkdir -p dist/apple
+            CGO_ENABLED=1 CGO_CFLAGS="-mmacosx-version-min=14.0" CGO_LDFLAGS="-mmacosx-version-min=14.0" GOWORK=off \
+              go build -mod=readonly -trimpath -buildmode=c-archive -o dist/apple/libntaudio-macos.a ./internal/carchivecheck
+            task build-ios-carchive
+            rm -rf dist/NTAudioBridge.xcframework
+            xcodebuild -create-xcframework \
+              -library dist/apple/libntaudio-macos.a \
+              -library dist/ios/libntaudio-iphoneos.a \
+              -library dist/ios/libntaudio-iphonesimulator.a \
+              -output dist/NTAudioBridge.xcframework
+            NTAUDIO_REUSE_CARCHIVE=1 ./examples/ios-sample/build.sh all
+            MOD_CACHE="${TMPDIR:-/tmp}/ntaudio-swift-module-cache"
+            xcrun --sdk iphoneos swiftc -typecheck -target arm64-apple-ios17.0 \
+              -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" -module-cache-path "$MOD_CACHE" \
+              -import-objc-header apple/NTAudio/Sources/CNTAudio/include/CNTAudio.h -parse-as-library \
+              apple/NTAudio/Sources/NTAudio/*.swift
+          fi
+          swift test --package-path apple/NTAudio
+          ./tools/verify-swiftpm-consumer.sh

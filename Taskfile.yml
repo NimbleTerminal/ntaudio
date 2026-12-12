@@ -1,0 +1,261 @@
+# Copyright (c) 2026 Neomantra Corp.
+# SPDX-License-Identifier: MIT
+version: '3'
+
+vars:
+  DEMOS: sequencer spatial mixer synth mic
+  FUZZ_TARGETS: .:FuzzDecodeEvent .:FuzzDecodeEventsInto midi:FuzzParseSMF midi:FuzzParseLiveMIDI inst/sf2:FuzzParseAndRenderSF2 osc:FuzzParseOSC osc:FuzzMatchOSC source/mediabox:FuzzParseAndWriteWireAudio source/pcm:FuzzPCMChunkFraming
+  FUZZTIME: 5s
+  XROS_DEPLOYMENT_TARGET: '26.0'
+  IOS_DEPLOYMENT_TARGET: '17.0'
+
+tasks:
+  default:
+    cmds:
+      - task: build
+      - task: test-race
+
+  build:
+    desc: Build the ntaudio CLI binary (with live desktop miniaudio playback)
+    cmds:
+      - mkdir -p dist
+      - go build -mod=readonly -o dist/ntaudio ./cmd/ntaudio
+
+  build-wasm:
+    desc: Build the ntaudio Web Worker WASM binary and TypeScript ESM wrapper
+    cmds:
+      - mkdir -p dist/wasm
+      - GOOS=js GOARCH=wasm CGO_ENABLED=0 go build -mod=readonly -ldflags="-s -w" -o dist/wasm/ntaudio.wasm ./cmd/ntaudio-wasm
+      - cp "$(go env GOROOT)/lib/wasm/wasm_exec.js" dist/wasm/wasm_exec.js
+      - node --no-warnings web/build.mjs
+
+  build-web:
+    desc: Build the consolidated Booba WASM demo gallery into dist/web
+    deps: [build-wasm]
+    cmds:
+      - rm -rf dist/web
+      - for: {var: DEMOS}
+        cmd: mkdir -p dist/web/{{.ITEM}}
+      - for: {var: DEMOS}
+        cmd: GOOS=js GOARCH=wasm CGO_ENABLED=0 go -C examples/demos build -mod=readonly -ldflags="-s -w" -o ../../dist/web/{{.ITEM}}/app.wasm ./cmd/{{.ITEM}}
+      - for: {var: DEMOS}
+        cmd: go -C examples/demos tool booba-assets ../../dist/web/{{.ITEM}}/
+      - cp -R web/gallery/. dist/web/
+      - cp web/src/ntaudio-worklet.js dist/web/ntaudio-worklet.js
+      - mkdir -p dist/web/dist dist/web/player dist/web/piano
+      - cp -R web/dist/. dist/web/dist/
+      - cp web/player/index.html dist/web/player/index.html
+      - cp examples/piano-scene/web/index.html dist/web/piano/index.html
+      - touch dist/web/.nojekyll
+
+  serve-wasm:
+    desc: Build and serve the ntaudio Booba WASM demo gallery, Guide, web player, and 3D piano scene over HTTP
+    deps: [build-web]
+    cmds:
+      - |
+        if command -v hugo >/dev/null 2>&1; then
+          hugo -s docs/hugo --minify --baseURL /docs/ --destination ../../dist/web/docs
+        fi
+      - node --no-warnings web/serve.mjs {{.CLI_ARGS}}
+
+  build-site:
+    desc: Build the gallery with the guide at /docs/, as Pages serves them (needs hugo extended)
+    cmds:
+      - task: build-web
+      - task: docs:hugo:build
+        vars: {CLI_ARGS: --destination ../../dist/web/docs}
+      - node --no-warnings web/test/verify_site_prefix.mjs
+
+  docs:hugo:serve:
+    desc: Serve the Hugo guide while editing it (needs hugo extended and the theme submodule)
+    dir: docs/hugo
+    cmds: ['hugo serve {{.CLI_ARGS}}']
+
+  docs:hugo:build:
+    desc: Build the Hugo guide into docs/hugo/public (pass hugo flags after --)
+    dir: docs/hugo
+    cmds: ['hugo --minify {{.CLI_ARGS}}']
+
+  docs:clean:
+    desc: Remove what the docs tasks generate
+    cmds: [rm -rf docs/hugo/public docs/hugo/resources]
+
+  build:demo:
+    internal: true
+    label: 'build:demo:{{.NAME}}'
+    requires: {vars: [NAME]}
+    cmds:
+      - mkdir -p dist/bin
+      - go -C examples/demos build -mod=readonly -o ../../dist/bin/ntaudio-{{.NAME}} ./cmd/{{.NAME}}
+
+  sequencer:
+    desc: Run the interactive lookahead sequencer & transport demo natively
+    deps: [{task: build:demo, vars: {NAME: sequencer}}]
+    cmds:
+      - dist/bin/ntaudio-sequencer {{.CLI_ARGS}}
+
+  spatial:
+    desc: Run the interactive 3D ENU spatial mixer demo natively
+    deps: [{task: build:demo, vars: {NAME: spatial}}]
+    cmds:
+      - dist/bin/ntaudio-spatial {{.CLI_ARGS}}
+
+  mixer:
+    desc: Run the interactive live-graph-swap & PCM mixer demo natively
+    deps: [{task: build:demo, vars: {NAME: mixer}}]
+    cmds:
+      - dist/bin/ntaudio-mixer {{.CLI_ARGS}}
+
+  synth:
+    desc: Run the interactive SoundFont synthesizer & pedals lab natively
+    deps: [{task: build:demo, vars: {NAME: synth}}]
+    cmds:
+      - dist/bin/ntaudio-synth {{.CLI_ARGS}}
+
+  mic:
+    desc: Run the interactive microphone capture & input lab natively
+    deps: [{task: build:demo, vars: {NAME: mic}}]
+    cmds:
+      - dist/bin/ntaudio-mic {{.CLI_ARGS}}
+
+  fmt:
+    desc: Format all tracked and untracked Go files
+    cmds:
+      - gofmt -w .
+
+  fmt-check:
+    desc: Verify all Go files are gofmt-clean
+    cmds:
+      - test -z "$(gofmt -l .)"
+
+  vet:
+    desc: Run go vet on native and js/wasm targets
+    cmds:
+      - go vet -mod=readonly ./...
+      - GOOS=js GOARCH=wasm CGO_ENABLED=0 go vet -mod=readonly . ./internal/ring ./midi/... ./osc/... ./seq ./inst/... ./source/... ./input/... ./engine/... ./scene ./examples/piano-scene/scene ./output/... ./cmd/ntaudio-wasm
+
+  test:
+    desc: Run unit tests with CGO_ENABLED=0
+    cmds:
+      - CGO_ENABLED=0 go test -mod=readonly ./...
+
+  test-race:
+    desc: Run unit tests with Go race detector
+    cmds:
+      - go test -mod=readonly -race ./...
+
+  test-wasm:
+    desc: Run core, ntaudio-wasm, MIDI, OSC, sequencer, synth, PCM, engine, scene, piano-scene, offline, and WebAudio tests under GOOS=js GOARCH=wasm
+    deps: [build-wasm]
+    cmds:
+      - PATH="$(go env GOROOT)/lib/wasm:$PATH" GOOS=js GOARCH=wasm CGO_ENABLED=0 go test -mod=readonly . ./cmd/ntaudio-wasm ./internal/ring ./midi/... ./osc/... ./seq ./inst/... ./source/... ./input/... ./engine/... ./scene ./examples/piano-scene/scene ./output/...
+      - node --no-warnings web/test/node_worker_test.mjs
+
+  test-demos:
+    desc: Vet (native and js/wasm) and race-test the standalone examples/demos module
+    cmds:
+      - go -C examples/demos vet -mod=readonly ./...
+      - GOOS=js GOARCH=wasm CGO_ENABLED=0 go -C examples/demos vet -mod=readonly ./...
+      - go -C examples/demos test -mod=readonly -race -count=1 ./...
+
+  build-visionos-carchive:
+    desc: Build c-archives for macOS XCTest, visionOS device (xros), and visionOS simulator (xrsimulator)
+    platforms: [darwin]
+    cmds:
+      - mkdir -p dist/apple dist/visionos
+      - CGO_ENABLED=1 CGO_CFLAGS="-mmacosx-version-min=14.0" CGO_LDFLAGS="-mmacosx-version-min=14.0" GOWORK=off go build -mod=readonly -trimpath -buildmode=c-archive -o dist/apple/libntaudio-macos.a ./internal/carchivecheck
+      - |
+        SDKROOT="$(xcrun --sdk xros --show-sdk-path)"
+        CC="$(xcrun --sdk xros --find clang) -target arm64-apple-xros{{.XROS_DEPLOYMENT_TARGET}} -isysroot $SDKROOT" \
+          GOOS=ios GOARCH=arm64 CGO_ENABLED=1 GOWORK=off \
+          go build -mod=readonly -trimpath -buildmode=c-archive -o dist/visionos/libntaudio-xros.a ./internal/carchivecheck
+      - |
+        SDKROOT="$(xcrun --sdk xrsimulator --show-sdk-path)"
+        CC="$(xcrun --sdk xrsimulator --find clang) -target arm64-apple-xros{{.XROS_DEPLOYMENT_TARGET}}-simulator -isysroot $SDKROOT" \
+          GOOS=ios GOARCH=arm64 CGO_ENABLED=1 GOWORK=off \
+          go build -mod=readonly -trimpath -buildmode=c-archive -o dist/visionos/libntaudio-xrsimulator.a ./internal/carchivecheck
+
+  build-ios-carchive:
+    desc: Build c-archives for iOS device (iphoneos) and iOS simulator (iphonesimulator)
+    platforms: [darwin]
+    cmds:
+      - mkdir -p dist/ios
+      - |
+        SDKROOT="$(xcrun --sdk iphoneos --show-sdk-path)"
+        CC="$(xcrun --sdk iphoneos --find clang) -target arm64-apple-ios{{.IOS_DEPLOYMENT_TARGET}} -isysroot $SDKROOT" \
+          GOOS=ios GOARCH=arm64 CGO_ENABLED=1 GOWORK=off \
+          go build -mod=readonly -trimpath -buildmode=c-archive -o dist/ios/libntaudio-iphoneos.a ./internal/carchivecheck
+      - |
+        SDKROOT="$(xcrun --sdk iphonesimulator --show-sdk-path)"
+        CC="$(xcrun --sdk iphonesimulator --find clang) -target arm64-apple-ios{{.IOS_DEPLOYMENT_TARGET}}-simulator -isysroot $SDKROOT" \
+          GOOS=ios GOARCH=arm64 CGO_ENABLED=1 GOWORK=off \
+          go build -mod=readonly -trimpath -buildmode=c-archive -o dist/ios/libntaudio-iphonesimulator.a ./internal/carchivecheck
+
+  build-apple-xcframework:
+    desc: Bundle macOS, iOS (device + simulator), and visionOS (device + simulator) c-archives into NTAudioBridge.xcframework
+    platforms: [darwin]
+    deps: [build-visionos-carchive, build-ios-carchive]
+    cmds:
+      - rm -rf dist/NTAudioBridge.xcframework
+      - |
+        xcodebuild -create-xcframework \
+          -library dist/apple/libntaudio-macos.a \
+          -library dist/ios/libntaudio-iphoneos.a \
+          -library dist/ios/libntaudio-iphonesimulator.a \
+          -library dist/visionos/libntaudio-xros.a \
+          -library dist/visionos/libntaudio-xrsimulator.a \
+          -output dist/NTAudioBridge.xcframework
+      - NTAUDIO_REUSE_CARCHIVE=1 ./examples/ios-sample/build.sh all
+      - |
+        MOD_CACHE="${TMPDIR:-/tmp}/ntaudio-swift-module-cache"
+        xcrun --sdk iphoneos swiftc -typecheck -target arm64-apple-ios{{.IOS_DEPLOYMENT_TARGET}} \
+          -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" -module-cache-path "$MOD_CACHE" \
+          -import-objc-header apple/NTAudio/Sources/CNTAudio/include/CNTAudio.h -parse-as-library \
+          apple/NTAudio/Sources/NTAudio/*.swift
+        xcrun --sdk xros swiftc -typecheck -target arm64-apple-xros{{.XROS_DEPLOYMENT_TARGET}} \
+          -sdk "$(xcrun --sdk xros --show-sdk-path)" -module-cache-path "$MOD_CACHE" \
+          -import-objc-header apple/NTAudio/Sources/CNTAudio/include/CNTAudio.h -parse-as-library \
+          apple/NTAudio/Sources/NTAudio/*.swift
+
+  verify-swiftpm:
+    desc: Verify root Package.swift external downstream consumer linkage and manifest consistency
+    platforms: [darwin]
+    cmds:
+      - ./tools/verify-swiftpm-consumer.sh
+
+  package-apple-xcframework:
+    desc: Build and package all 5 Apple slices into dist/NTAudioBridge.xcframework.zip and verify SwiftPM checksum
+    platforms: [darwin]
+    deps: [build-apple-xcframework]
+    cmds:
+      - ./tools/prepare-apple-release.sh --package-only
+
+  prepare-apple-release:
+    desc: Build, zip, checksum, and stamp Package.swift for a tagged release (VERSION=vX.Y.Z)
+    platforms: [darwin]
+    requires: {vars: [VERSION]}
+    deps: [build-apple-xcframework]
+    cmds:
+      - ./tools/prepare-apple-release.sh {{.VERSION}}
+
+  fuzz-smoke:
+    desc: Run every fuzz target briefly
+    cmds:
+      - for: {var: FUZZ_TARGETS}
+        cmd: go test -mod=readonly -parallel=2 -run='^$' -fuzz='^{{index (splitList ":" .ITEM) 1}}$' -fuzztime={{.FUZZTIME}} ./{{index (splitList ":" .ITEM) 0}}
+
+  fetch-soundfont:
+    desc: Download and SHA-256-verify the compact CC0 test SoundFont
+    cmds:
+      - go run ./tools/fetch-soundfont --font small --dir testdata/soundfonts
+
+  ci:
+    desc: Full cross-surface verification (fmt, vet, CGO=0, race tests, js/wasm + worklet, demos module, Apple visionOS/iOS xcframework)
+    cmds:
+      - task: fmt-check
+      - task: vet
+      - task: test
+      - task: test-race
+      - task: test-wasm
+      - task: test-demos
+      - task: build-apple-xcframework

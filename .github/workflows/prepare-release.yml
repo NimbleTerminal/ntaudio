@@ -1,0 +1,182 @@
+# Copyright (c) 2026 Neomantra Corp.
+# SPDX-License-Identifier: MIT
+
+name: Prepare Release
+
+# Builds the 5-slice `NTAudioBridge.xcframework.zip` (macOS, iOS, iOS Simulator,
+# visionOS, visionOS Simulator) on GitHub's macOS runner, verifies the SwiftPM
+# test suite and an isolated external downstream consumer, signs a build
+# provenance attestation, uploads the zip artifact keyed by `<version>-<sha256>`,
+# and commits the stamped `web/package.json` and `Package.swift` manifests to
+# `main` so tagging `vX.Y.Z` triggers `release.yml` with zero local builds or
+# manual uploads.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release tag to prepare on main, e.g. v0.1.0'
+        required: true
+        type: string
+
+permissions:
+  contents: write      # push "Prepare vX.Y.Z release" commit to main
+  id-token: write      # sign build provenance attestation
+  attestations: write  # store build provenance attestation
+
+concurrency:
+  group: prepare-release
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Build 5-slice XCFramework & stamp release manifests
+    runs-on: macos-latest
+    steps:
+      - name: Require main branch and valid unused v<semver> tag
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" != "refs/heads/main" ]]; then
+            echo "::error::prepare-release.yml must be dispatched from main, got $GITHUB_REF"
+            exit 1
+          fi
+          if ! [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::'$VERSION' is not a v<semver> tag (e.g. v0.1.0)"
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Refuse if tag already exists
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if git rev-parse -q --verify "refs/tags/${VERSION}" >/dev/null; then
+            echo "::error::tag ${VERSION} already exists; prepare a new version instead"
+            exit 1
+          fi
+
+      - name: Ensure Xcode with iOS and visionOS SDKs
+        run: |
+          set -euo pipefail
+          if ! xcrun --sdk xros --show-sdk-path >/dev/null 2>&1; then
+            for xc in $(ls -d /Applications/Xcode_*.app 2>/dev/null | grep -vi beta | sort -V -r); do
+              if [[ -d "$xc/Contents/Developer/Platforms/XROS.platform" ]]; then
+                echo "Selecting Xcode with visionOS SDK: $xc"
+                sudo xcode-select -s "$xc"
+                break
+              fi
+            done
+          fi
+          if ! xcrun --sdk xros --show-sdk-path >/dev/null 2>&1; then
+            echo "Downloading visionOS platform SDK..."
+            sudo xcodebuild -downloadPlatform visionOS
+          fi
+          xcrun --sdk macosx --show-sdk-path
+          xcrun --sdk iphoneos --show-sdk-path
+          xcrun --sdk iphonesimulator --show-sdk-path
+          xcrun --sdk xros --show-sdk-path
+          xcrun --sdk xrsimulator --show-sdk-path
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            examples/demos/go.sum
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+
+      - uses: go-task/setup-task@v1
+        with:
+          version: 3.x
+
+      - name: Stamp web/package.json version
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          SEMVER="${VERSION#v}"
+          node - "$SEMVER" <<'JS'
+          import { readFileSync, writeFileSync } from "node:fs";
+          const semver = process.argv[2];
+          const pkgPath = "./web/package.json";
+          const pkg = JSON.parse(readFileSync(pkgPath, "utf8"));
+          pkg.version = semver;
+          writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + "\n", "utf8");
+          console.log(`Updated web/package.json -> ${pkg.name}@${pkg.version}`);
+          JS
+
+      - name: Build 5-slice XCFramework, run Swift tests, and stamp Package.swift
+        id: stamp
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          task build-apple-xcframework
+          swift test --package-path apple/NTAudio
+          ./tools/prepare-apple-release.sh "$VERSION"
+          CHECKSUM="$(python3 -c 'import re,pathlib; m=re.search(r"^let\s+releaseChecksum\s*=\s*\"([^\"]*)\"", pathlib.Path("Package.swift").read_text(), re.M); print(m.group(1))')"
+          if [[ ! "$CHECKSUM" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::invalid stamped releaseChecksum '$CHECKSUM'"
+            exit 1
+          fi
+          echo "checksum=$CHECKSUM" >> "$GITHUB_OUTPUT"
+          echo "artifact_name=xcframework-${VERSION}-${CHECKSUM}" >> "$GITHUB_OUTPUT"
+
+      - name: Attest NTAudioBridge.xcframework.zip
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: dist/NTAudioBridge.xcframework.zip
+
+      - name: Upload NTAudioBridge.xcframework.zip artifact for release.yml
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.stamp.outputs.artifact_name }}
+          path: dist/NTAudioBridge.xcframework.zip
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Commit and push release preparation to main
+        env:
+          VERSION: ${{ inputs.version }}
+          CHECKSUM: ${{ steps.stamp.outputs.checksum }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          git config user.name 'NimbleTerminal Build Bot'
+          git config user.email 'build@nimbleterminal.invalid'
+          git add web/package.json Package.swift apple/NTAudio/Package.swift
+          if git diff --cached --quiet; then
+            echo "Manifests already stamped for ${VERSION} (${CHECKSUM}); nothing to commit."
+          else
+            git commit -m "Prepare ${VERSION} release" -m "XCFramework SHA-256: ${CHECKSUM}" -m "CI: ${RUN_URL}"
+            git push origin HEAD:main
+          fi
+          COMMIT_SHA="$(git rev-parse HEAD)"
+          cat >> "$GITHUB_STEP_SUMMARY" <<EOF
+          ### Prepared \`${VERSION}\` (\`${COMMIT_SHA:0:7}\`)
+          - **5-slice \`NTAudioBridge.xcframework.zip\` SHA-256:** \`${CHECKSUM}\`
+          - **Artifact:** \`xcframework-${VERSION}-${CHECKSUM}\`
+
+          #### Next steps
+          1. Tag and push \`${VERSION}\` (triggers \`release.yml\` to attest and publish the full GitHub Release):
+             \`\`\`sh
+             git pull --ff-only
+             git tag ${VERSION}
+             git push origin ${VERSION}
+             \`\`\`
+          2. Once \`release.yml\` finishes creating the GitHub Release, stage and mirror \`@nimbleterminal/ntaudio\`:
+             \`\`\`sh
+             gh workflow run publish.yml -f tag=${VERSION}
+             # Approve staged package on npmjs.com with 2FA, then run again to publish the GitHub Packages mirror:
+             gh workflow run publish.yml -f tag=${VERSION}
+             \`\`\`
+          EOF

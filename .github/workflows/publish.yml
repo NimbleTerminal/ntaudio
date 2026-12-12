@@ -1,0 +1,251 @@
+# Copyright (c) 2026 Neomantra Corp.
+# SPDX-License-Identifier: MIT
+
+name: publish
+
+# Stages `@nimbleterminal/ntaudio` on npmjs.com for maintainer approval and,
+# once that version is live there, publishes the exact same tarball to GitHub
+# Packages (matching NimbleTerminal/ntwebterm).
+#
+# It stages the exact npm tarball (`nimbleterminal-ntaudio-<version>.tgz`)
+# attached to the tag's GitHub Release by `release.yml`, after checking it
+# against the release's `SHA256SUMS` and against `release.yml`'s signed build
+# provenance attestation, so nothing is rebuilt here. Run it from the Actions
+# tab once that GitHub Release exists. (A release created with `GITHUB_TOKEN`
+# cannot start another workflow, so this does not run on its own.)
+#
+# One-time bootstrap before the very first OIDC run: npm attaches a trusted
+# publisher only to a package that already exists, and a package exists only
+# once it has a version. Publish a 0.0.0 placeholder from `web/` by hand, bind
+# the trusted publisher, and deprecate 0.0.0:
+#   cd web && npm version 0.0.0 --no-git-tag-version
+#   npm publish --access public --@nimbleterminal:registry=https://registry.npmjs.org/
+#   npm trust github @nimbleterminal/ntaudio --file publish.yml --repo NimbleTerminal/ntaudio --allow-stage-publish
+#   npm deprecate @nimbleterminal/ntaudio@0.0.0 "Placeholder; use 0.1.0 or later."
+# The scope flag matters on a machine whose `.npmrc` maps `@nimbleterminal` to
+# GitHub Packages: for a scoped package it wins over `--registry`. `npm trust`
+# takes no such flag and always talks to npmjs.com. Never publish a real
+# release by hand: Run 2 compares npm's copy with the release tarball.
+#
+# Every release takes two runs of this workflow:
+# 1. First run stages the version on npmjs.com (`--provenance`) and stops. A
+#    maintainer approves it on npmjs.com with 2FA.
+# 2. Second run, for the same tag, finds the version live on npmjs.com, checks
+#    that its SHA-512 integrity matches the release tarball, and publishes the
+#    GitHub Packages mirror.
+# The mirror therefore never carries a version that npmjs.com does not.
+#
+# Authentication needs no stored secret:
+# - npmjs.com uses trusted publishing (OIDC). The package's trusted publisher
+#   must name `NimbleTerminal/ntaudio` and `publish.yml` with
+#   `--allow-stage-publish`.
+# - GitHub Packages uses this workflow's `GITHUB_TOKEN`.
+#
+# A version already present on a registry is skipped, and a version already
+# staged is recognized by npm's conflict response, so a run can be repeated
+# safely at any point.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to stage on npmjs.com and publish to GitHub Packages, e.g. v0.1.0'
+        required: true
+        type: string
+
+permissions:
+  contents: read      # download release assets
+  attestations: read  # verify release tarball build provenance
+  id-token: write     # npmjs.com OIDC trusted publishing
+  packages: write     # GitHub Packages (@nimbleterminal/ntaudio)
+
+concurrency:
+  group: publish-${{ inputs.tag }}
+  cancel-in-progress: false
+
+env:
+  PACKAGE: '@nimbleterminal/ntaudio'
+  # npm drops '@' and turns '/' into '-' when naming a scoped tarball.
+  TARBALL_PREFIX: nimbleterminal-ntaudio
+  GITHUB_PACKAGES_REGISTRY: https://npm.pkg.github.com
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check the tag
+        id: tag
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::'$TAG' is not a v<semver> tag"
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+          # Prereleases go to the `next` dist-tag so they never become `latest`.
+          if [[ "$VERSION" == *-* ]]; then DIST_TAG=next; else DIST_TAG=latest; fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "dist_tag=$DIST_TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Download and verify the release tarball
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir release
+          cd release
+          TARBALL="${TARBALL_PREFIX}-${VERSION}.tgz"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --pattern "$TARBALL" --pattern SHA256SUMS
+          # Check the tarball against its own SHA256SUMS line, matched by exact
+          # file name: exactly one line must name it, and its hash must match.
+          awk -v f="$TARBALL" '$2 == f || $2 == "./" f || $2 == "*" f' SHA256SUMS > tarball.sha256
+          if [ "$(wc -l < tarball.sha256)" -ne 1 ]; then
+            echo "::error::SHA256SUMS must list $TARBALL exactly once"
+            exit 1
+          fi
+          sha256sum --check --strict tarball.sha256
+          # SHA256SUMS sits next to the tarball, so it only guards against a
+          # damaged download. The attestation ties these exact bytes to the
+          # release.yml workflow run for refs/tags/<tag>.
+          if ! gh attestation verify "$TARBALL" --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/release.yml" \
+            --source-ref "refs/tags/${TAG}"; then
+            echo "::error::could not verify build provenance of $TARBALL from release.yml for refs/tags/${TAG}; see gh's message above. If the attestation service was unreachable, run this again. If there is no matching attestation, the release was not built by release.yml running for the tag itself."
+            exit 1
+          fi
+          mkdir unpacked
+          tar -xzf "$TARBALL" -C unpacked
+          NAME=$(jq -r .name unpacked/package/package.json)
+          PACKED=$(jq -r .version unpacked/package/package.json)
+          if [ "$NAME" != "$PACKAGE" ] || [ "$PACKED" != "$VERSION" ]; then
+            echo "::error::tarball is $NAME@$PACKED, expected $PACKAGE@$VERSION"
+            exit 1
+          fi
+          for req in dist/index.js dist/index.d.ts dist/ntaudio-worker.js dist/ntaudio-worklet.js dist/ntaudio.wasm dist/wasm_exec.js LICENSE THIRD_PARTY_NOTICES.md README.md; do
+            if [ ! -s "unpacked/package/$req" ]; then
+              echo "::error::tarball missing required file package/$req"
+              exit 1
+            fi
+          done
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+
+      # Staged publishing needs npm 11.15.0 or later.
+      - name: Update npm
+        run: npm install --global npm@^11.15.0
+
+      - name: Stage on npmjs.com for approval
+        id: npmjs
+        env:
+          TAG: ${{ inputs.tag }}
+          VERSION: ${{ steps.tag.outputs.version }}
+          DIST_TAG: ${{ steps.tag.outputs.dist_tag }}
+        run: |
+          set -euo pipefail
+          TARBALL="./release/${TARBALL_PREFIX}-${VERSION}.tgz"
+          # 0: the version is on the registry. 1: the registry says it is not
+          # there (E404). Anything else (503, network failure) stops the step
+          # instead of being misread as "not there".
+          on_registry() {
+            local out code
+            if out=$(npm view "${PACKAGE}@${VERSION}" version --json "$@" 2>/dev/null); then
+              return 0
+            fi
+            code=$(jq -r '.error.code // empty' <<<"$out" 2>/dev/null || true)
+            if [ "$code" = "E404" ]; then
+              return 1
+            fi
+            echo "::error::could not ask the registry about ${PACKAGE}@${VERSION} (${code:-no answer})"
+            exit 1
+          }
+          # Live on npmjs.com: confirm its SHA-512 integrity matches this exact
+          # release tarball, then allow the GitHub Packages mirror step to run.
+          confirm_live() {
+            local live ours
+            live=$(npm view "${PACKAGE}@${VERSION}" dist.integrity --registry https://registry.npmjs.org)
+            ours="sha512-$(openssl dgst -sha512 -binary "$TARBALL" | base64 -w0)"
+            if [ "$live" != "$ours" ]; then
+              echo "::error::${PACKAGE}@${VERSION} on npmjs.com (${live}) is not the release tarball (${ours})"
+              exit 1
+            fi
+            echo "${PACKAGE}@${VERSION} is live on npmjs.com and matches the release tarball."
+            echo "live=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+          if on_registry --registry https://registry.npmjs.org; then
+            confirm_live
+          fi
+          PENDING=" GitHub Packages is not published yet. After approving the release on npmjs.com, run this workflow again for ${TAG} to publish it there."
+          # No token is configured, so npm authenticates with the workflow's
+          # OIDC identity. --provenance is explicit so the staged release
+          # carries a signed attestation naming this workflow.
+          # --ignore-scripts: the tarball is already built.
+          # --json so that a refusal comes back as a machine-readable error.
+          if ! out=$(npm stage publish "$TARBALL" \
+            --registry https://registry.npmjs.org \
+            --access public --tag "$DIST_TAG" --provenance --ignore-scripts --json); then
+            echo "$out"
+            code=$(jq -r '.error.code // empty' <<<"$out" 2>/dev/null || true)
+            text=$(jq -r '.error | [.summary, .detail] | join(" ")' <<<"$out" 2>/dev/null || true)
+            if [ "$code" = "E409" ] || [ "$code" = "EPUBLISHCONFLICT" ] ||
+              grep -qiE 'already (been )?staged|already exists|previously published|cannot publish over' <<<"$text"; then
+              # It may have been approved between the check above and now.
+              if on_registry --registry https://registry.npmjs.org; then
+                confirm_live
+              fi
+              if grep -qiE 'previously published|cannot publish over' <<<"$text"; then
+                echo "::error::npm will not stage ${PACKAGE}@${VERSION}: this version was published before and is no longer live, so the number cannot be reused. Release a new version."
+                exit 1
+              fi
+              echo "::warning::npm will not stage ${PACKAGE}@${VERSION}: the version number is already taken, but it is not live. If it is in the Staged Packages tab, approve it.${PENDING} If it is not there, the number was used before and a new version is needed."
+              exit 0
+            fi
+            echo "::error::npm refused to stage ${PACKAGE}@${VERSION} (${code:-no error code}). If an earlier run already staged this version, approve or reject that stage; if this is an authorization error, the trusted publisher may lack --allow-stage-publish."
+            exit 1
+          fi
+          echo "$out"
+          MESSAGE="${PACKAGE}@${VERSION} is staged on npmjs.com, not published. A maintainer must approve it: npm stage list ${PACKAGE}, then npm stage approve <stage-id>, or use the Staged Packages tab.${PENDING}"
+          echo "::notice::${MESSAGE}"
+          echo "${MESSAGE}" >> "$GITHUB_STEP_SUMMARY"
+
+      # Only once the version is live on npmjs.com, so a staged release that
+      # is rejected or never approved leaves nothing behind on the mirror.
+      - name: Publish to GitHub Packages
+        if: steps.npmjs.outputs.live == 'true'
+        env:
+          NODE_AUTH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.tag.outputs.version }}
+          DIST_TAG: ${{ steps.tag.outputs.dist_tag }}
+        run: |
+          set -euo pipefail
+          NPMRC="$RUNNER_TEMP/github-packages.npmrc"
+          # Single quotes on purpose: npm expands ${NODE_AUTH_TOKEN} itself,
+          # so the token is never written to disk.
+          # shellcheck disable=SC2016
+          printf '//npm.pkg.github.com/:_authToken=${NODE_AUTH_TOKEN}\n' > "$NPMRC"
+          on_registry() {
+            local out code
+            if out=$(npm view "${PACKAGE}@${VERSION}" version --json "$@" 2>/dev/null); then
+              return 0
+            fi
+            code=$(jq -r '.error.code // empty' <<<"$out" 2>/dev/null || true)
+            if [ "$code" = "E404" ]; then
+              return 1
+            fi
+            echo "::error::could not ask the registry about ${PACKAGE}@${VERSION} (${code:-no answer})"
+            exit 1
+          }
+          if on_registry --registry "$GITHUB_PACKAGES_REGISTRY" --userconfig "$NPMRC"; then
+            echo "${PACKAGE}@${VERSION} is already on GitHub Packages; skipping."
+            exit 0
+          fi
+          npm publish "./release/${TARBALL_PREFIX}-${VERSION}.tgz" \
+            --registry "$GITHUB_PACKAGES_REGISTRY" --userconfig "$NPMRC" \
+            --access public --tag "$DIST_TAG" --ignore-scripts

@@ -1,0 +1,276 @@
+# Copyright (c) 2026 Neomantra Corp.
+# SPDX-License-Identifier: MIT
+
+name: Release
+
+# Builds cross-platform `ntaudio` CLI binaries, the `@nimbleterminal/ntaudio`
+# npm tarball (`nimbleterminal-ntaudio-<version>.tgz`), and the standalone Web
+# Worker WASM archive for a `v*` tag, fetches and provenance-verifies the exact
+# 5-slice `NTAudioBridge.xcframework.zip` built by `prepare-release.yml`, signs
+# release provenance attestations for `refs/tags/v<version>`, and publishes an
+# immutable GitHub Release.
+#
+# Run `gh workflow run prepare-release.yml -f version=vX.Y.Z` on `main` before
+# tagging so CI builds the 5-slice XCFramework and commits the stamped
+# `web/package.json` and `Package.swift` manifests.
+#
+# To re-run for an existing tag, re-run its Actions run or dispatch this
+# workflow with the `v*` tag selected as the ref ("Use workflow from") so the
+# build provenance attestation records `refs/tags/v<version>`. Any non-tag ref
+# is refused.
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  actions: read        # download CI-built NTAudioBridge.xcframework.zip from prepare-release.yml
+  contents: write      # create immutable GitHub Release
+  id-token: write      # sign build provenance attestations
+  attestations: write  # store & verify build provenance attestations
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  cli:
+    name: Build CLI (${{ matrix.os }}/${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - runner: macos-latest
+            os: darwin
+            arch: arm64
+            ext: ""
+          - runner: ubuntu-latest
+            os: linux
+            arch: amd64
+            ext: ""
+          - runner: windows-latest
+            os: windows
+            arch: amd64
+            ext: ".exe"
+    steps:
+      - name: Require a v* tag ref
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF" != refs/tags/v* ]]; then
+            echo "::error::release.yml only runs for refs/tags/v*, got $GITHUB_REF"
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Build and archive ntaudio CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF#refs/tags/}"
+          STAGE="ntaudio-${TAG}-${{ matrix.os }}-${{ matrix.arch }}"
+          mkdir -p "release-out/${STAGE}"
+          CGO_ENABLED=1 go build -mod=readonly -trimpath -ldflags="-s -w" \
+            -o "release-out/${STAGE}/ntaudio${{ matrix.ext }}" ./cmd/ntaudio
+          cp LICENSE THIRD_PARTY_NOTICES.md README.md "release-out/${STAGE}/"
+          if [[ "${{ matrix.os }}" == "windows" ]]; then
+            (cd release-out && 7z a -tzip "${STAGE}.zip" "${STAGE}")
+          else
+            tar -C release-out -czf "release-out/${STAGE}.tar.gz" "${STAGE}"
+          fi
+          rm -rf "release-out/${STAGE}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-${{ matrix.os }}-${{ matrix.arch }}
+          path: release-out/*
+
+  web:
+    name: Build npm tarball & Web Worker WASM bundle
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require a v* tag ref
+        run: |
+          if [[ "$GITHUB_REF" != refs/tags/v* ]]; then
+            echo "::error::release.yml only runs for refs/tags/v*, got $GITHUB_REF"
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+
+      - uses: go-task/setup-task@v1
+        with:
+          version: 3.x
+
+      - name: Verify web/package.json version and pack npm tarball
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF#refs/tags/}"
+          VERSION="${TAG#v}"
+          PKG_NAME="$(node -e "import { readFileSync } from 'node:fs'; console.log(JSON.parse(readFileSync('./web/package.json', 'utf8')).name)")"
+          PKG_VERSION="$(node -e "import { readFileSync } from 'node:fs'; console.log(JSON.parse(readFileSync('./web/package.json', 'utf8')).version)")"
+          if [[ "$PKG_NAME" != "@nimbleterminal/ntaudio" ]]; then
+            echo "::error::web/package.json name is '$PKG_NAME', expected '@nimbleterminal/ntaudio'"
+            exit 1
+          fi
+          if [[ "v$PKG_VERSION" != "$TAG" ]]; then
+            echo "::error::Tag $TAG does not match web/package.json version $PKG_VERSION (run prepare-release.yml first)"
+            exit 1
+          fi
+
+          task build-wasm
+          mkdir -p release-out
+
+          # Immutable npm tarball (`nimbleterminal-ntaudio-<version>.tgz`) verified & published by publish.yml:
+          (cd web && npm pack --pack-destination ../release-out)
+          test -s "release-out/nimbleterminal-ntaudio-${VERSION}.tgz"
+
+          # Standalone web runtime archive for hosts serving files directly without npm:
+          STAGE="ntaudio-${TAG}-web"
+          mkdir -p "release-out/${STAGE}"
+          cp -R web/dist/. "release-out/${STAGE}/"
+          cp LICENSE THIRD_PARTY_NOTICES.md web/README.md "release-out/${STAGE}/"
+          tar -C release-out -czf "release-out/${STAGE}.tar.gz" "${STAGE}"
+          rm -rf "release-out/${STAGE}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-wasm
+          path: release-out/*
+
+  publish:
+    name: Fetch CI XCFramework, attest & publish immutable GitHub Release
+    needs: [cli, web]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: release
+          merge-multiple: true
+
+      - name: Verify Package.swift checksum & download CI-built XCFramework
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF#refs/tags/}"
+
+          EXPECTED_SUM="$(python3 - "${TAG}" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          tag = sys.argv[1]
+          sums = []
+          for rel in ["Package.swift", "apple/NTAudio/Package.swift"]:
+              txt = Path(rel).read_text(encoding="utf-8")
+              m_tag = re.search(r'^let\s+releaseTag\s*=\s*"([^"]*)"', txt, re.M)
+              m_sum = re.search(r'^let\s+releaseChecksum\s*=\s*"([^"]*)"', txt, re.M)
+              if not m_tag or not m_sum:
+                  raise SystemExit(f"error: {rel} missing releaseTag / releaseChecksum")
+              if not m_sum.group(1):
+                  raise SystemExit(
+                      f"error: {rel} has empty releaseChecksum; dispatch prepare-release.yml for {tag} before tagging"
+                  )
+              if m_tag.group(1) != tag:
+                  raise SystemExit(f"error: {rel} has releaseTag={m_tag.group(1)!r}, expected {tag!r}")
+              if not re.fullmatch(r"[0-9a-f]{64}", m_sum.group(1)):
+                  raise SystemExit(f"error: {rel} has invalid SHA-256 releaseChecksum")
+              sums.append(m_sum.group(1))
+          if sums[0] != sums[1]:
+              raise SystemExit(f"error: Package.swift checksums out of sync: {sums}")
+          print(sums[0])
+          PY
+          )"
+
+          ARTIFACT_NAME="xcframework-${TAG}-${EXPECTED_SUM}"
+          ARTIFACTS_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts?name=${ARTIFACT_NAME}&per_page=10")"
+          RUN_ID="$(jq -r '[.artifacts[] | select(.expired == false) | .workflow_run.id][0] // empty' <<<"$ARTIFACTS_JSON")"
+          if [[ -z "$RUN_ID" ]]; then
+            echo "::error::no active CI artifact '${ARTIFACT_NAME}' found from prepare-release.yml; dispatch prepare-release.yml for ${TAG} before tagging"
+            exit 1
+          fi
+
+          gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --name "$ARTIFACT_NAME" --dir release
+          test -s release/NTAudioBridge.xcframework.zip
+
+          ACTUAL_SUM="$(sha256sum release/NTAudioBridge.xcframework.zip | awk '{print $1}')"
+          if [[ "$ACTUAL_SUM" != "$EXPECTED_SUM" ]]; then
+            echo "::error::downloaded NTAudioBridge.xcframework.zip sha256 ($ACTUAL_SUM) != Package.swift ($EXPECTED_SUM)"
+            exit 1
+          fi
+          if ! gh attestation verify release/NTAudioBridge.xcframework.zip \
+            --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/prepare-release.yml" \
+            --source-ref "refs/heads/main"; then
+            echo "::error::could not verify build provenance of NTAudioBridge.xcframework.zip from prepare-release.yml on refs/heads/main"
+            exit 1
+          fi
+          echo "Verified CI-built NTAudioBridge.xcframework.zip (run=${RUN_ID}, sha256=${ACTUAL_SUM})"
+
+      - name: Stage SHA256SUMS and compare with any existing release
+        id: existing
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF#refs/tags/}"
+          (cd release && sha256sum ./* > SHA256SUMS)
+
+          # Only a 404 means there is no release yet. A rate limit or 5xx must
+          # fail closed rather than overwriting or re-attesting an existing release.
+          if ! body=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" 2>/dev/null); then
+            if [ "$(jq -r '.status // empty' <<<"$body" 2>/dev/null || true)" = "404" ]; then
+              echo "found=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "::error::could not ask GitHub whether release $TAG exists"
+            exit 1
+          fi
+          if ! jq -e '[.assets[].name] | index("SHA256SUMS")' <<<"$body" >/dev/null; then
+            echo "::error::Release $TAG exists without SHA256SUMS. Delete the release (not the tag) and run again."
+            exit 1
+          fi
+
+          mkdir existing
+          gh release download "$TAG" --pattern SHA256SUMS --dir existing
+          if ! diff -u existing/SHA256SUMS release/SHA256SUMS; then
+            echo "::error::Release $TAG exists and this build's files differ from it. Release files are never replaced. If $TAG was never published to npm, delete the release and run again; otherwise release a new version."
+            exit 1
+          fi
+          echo "Release $TAG already has these exact files; nothing to do."
+          echo "found=true" >> "$GITHUB_OUTPUT"
+
+      - name: Attest release files
+        if: steps.existing.outputs.found == 'false'
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: release/*
+
+      - name: Publish GitHub Release
+        if: steps.existing.outputs.found == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF#refs/tags/}"
+          printf 'Release %s.\n\n---\nBuilt from %s by %s\n' "$TAG" "$(git rev-parse HEAD)" "$RUN_URL" > notes.md
+          gh release create "$TAG" release/* --title "$TAG" --notes-file notes.md --verify-tag

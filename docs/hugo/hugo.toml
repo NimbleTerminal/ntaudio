@@ -1,0 +1,52 @@
+baseURL = "https://nimbleterminal.github.io/ntaudio/docs/"
+title = "ntaudio"
+theme = "hugo-book"
+contentDir = "content"
+
+# Disable auto-generated timestamps for reproducible builds
+enableGitInfo = false
+
+[params]
+  description = "Real-time zero-allocation audio engine, SoundFont synthesizer, sequencer, spatial mixer, and PCM stream sink for Go"
+
+  # hugo-book theme params
+  BookTheme = "auto"
+  BookFavicon = "favicon.svg"
+  BookToC = true
+  BookSection = "*"
+  BookRepo = "https://github.com/NimbleTerminal/ntaudio"
+  BookEditPath = "edit/main/docs/hugo"
+  BookDateFormat = "January 2, 2006"
+  BookSearch = true
+  BookComments = false
+
+[module]
+  [[module.mounts]]
+    source = "content"
+    target = "content"
+  [[module.mounts]]
+    source = "assets"
+    target = "assets"
+  [[module.mounts]]
+    source = "layouts"
+    target = "layouts"
+  [[module.mounts]]
+    source = "static"
+    target = "static"
+  [[module.mounts]]
+    source = "../../web/gallery/assets"
+    target = "static/posters"
+
+[markup]
+  [markup.goldmark]
+    [markup.goldmark.renderer]
+      unsafe = true
+  [markup.tableOfContents]
+    endLevel = 4
+    ordered = false
+    startLevel = 2
+
+[outputs]
+  home = ["HTML", "RSS"]
+  section = ["HTML"]
+  page = ["HTML"]

@@ -1,0 +1,155 @@
+// The Nimble brand on the docs, matching nt3d and gloss: the six brand colors
+// and white, Open Sans Condensed for headings and SemiCondensed for text.
+//   purple #3F3080 / #655BA7   red #E24F36   teal #4495AA   mint #A7D7B1   yellow #FBF4A5
+
+@use "sass:color";
+
+$ink: #3f3080;
+$muted: #655ba7;
+$red: #e24f36;
+$teal: #4495aa;
+$mint: #a7d7b1;
+$yellow: #fbf4a5;
+
+@font-face {
+  font-family: "Nimble Head";
+  src: url(fonts/OpenSans-CondensedBold.ttf) format("truetype");
+  font-weight: 700;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Nimble Body";
+  src: url(fonts/OpenSans-SemiCondensed.ttf) format("truetype");
+  font-weight: 400;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Nimble Body";
+  src: url(fonts/OpenSans-SemiCondensedSemiBold.ttf) format("truetype");
+  font-weight: 600 800;
+  font-display: swap;
+}
+
+@mixin theme-light {
+  --body-background: #fff;
+  --body-background-tint: none;
+  --body-font-color: #{$ink};
+
+  --color-link: #{$muted};
+  --color-visited-link: #{$ink};
+
+  --icon-filter: none;
+
+  --gray-100: #{color.mix($mint, #fff, 22%)};
+  --gray-200: #{color.mix($muted, #fff, 50%)};
+  --gray-500: #{$muted};
+
+  --wordmark-glyph: #{$ink};
+  --name-link: #{$red};
+
+  @include accent("default", $muted);
+  @include accent("note", $teal);
+  @include accent("tip", $mint);
+  @include accent("important", $ink);
+  @include accent("warning", $yellow);
+  @include accent("caution", $red);
+  @include accent("info", $teal);
+  @include accent("success", $mint);
+  @include accent("danger", $red);
+}
+
+@mixin theme-dark {
+  --body-background: #{$ink};
+  --body-background-tint: none;
+  --body-font-color: #fff;
+
+  --color-link: #{$yellow};
+  --color-visited-link: #{$mint};
+
+  --icon-filter: brightness(0) invert(1);
+
+  --gray-100: #{color.mix($muted, $ink, 40%)};
+  --gray-200: #{$muted};
+  --gray-500: #{$mint};
+
+  --wordmark-glyph: #{$yellow};
+  --name-link: #{$yellow};
+
+  @include accent("default", $muted);
+  @include accent("note", $teal);
+  @include accent("tip", $mint);
+  @include accent("important", $yellow);
+  @include accent("warning", $yellow);
+  @include accent("caution", $red);
+  @include accent("info", $teal);
+  @include accent("success", $mint);
+  @include accent("danger", $red);
+}
+
+html,
+body {
+  font-family: "Nimble Body", system-ui, sans-serif;
+}
+
+body {
+  border-top: 3px solid $teal;
+}
+
+h1,
+h2,
+h3,
+h4,
+.book-brand,
+.markdown th {
+  font-family: "Nimble Head", system-ui, sans-serif;
+  font-weight: 700;
+  letter-spacing: 0;
+}
+
+.markdown a {
+  text-underline-offset: 3px;
+}
+
+.book-brand {
+  font-size: 1.75rem;
+  line-height: 1;
+  a {
+    text-decoration: none;
+  }
+  .wordmark {
+    color: $red;
+    span {
+      color: var(--wordmark-glyph);
+    }
+  }
+}
+
+.book-search input {
+  border-radius: 999px;
+}
+.markdown .highlight pre,
+.markdown pre {
+  background-color: #1e1e1e !important;
+  color: #f0f0f0;
+}
+
+.markdown td:first-child > a {
+  color: var(--name-link);
+  font-weight: 600;
+}
+
+.markdown table thead th {
+  border-bottom: 2px solid $red;
+}
+
+.markdown td code {
+  white-space: nowrap;
+}
+
+.markdown img.poster {
+  display: block;
+  width: 100%;
+  max-width: 720px;
+  border-radius: 8px;
+  border: 1px solid var(--gray-200);
+}

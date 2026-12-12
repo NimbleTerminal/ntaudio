@@ -1,0 +1,86 @@
+# Copyright (c) 2026 Neomantra Corp.
+# SPDX-License-Identifier: MIT
+
+name: Pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build demo gallery & Hugo guide
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Setup Pages
+        id: pages
+        uses: actions/configure-pages@v5
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            examples/demos/go.sum
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - uses: go-task/setup-task@v1
+        with:
+          version: 3.x
+
+      - name: Install Hugo Extended and Dart Sass
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "${RUNNER_TEMP}/tools"
+          gh release download --repo sass/dart-sass --pattern 'dart-sass-*-linux-x64.tar.gz' --dir "${RUNNER_TEMP}/tools"
+          tar -xzf "${RUNNER_TEMP}/tools"/dart-sass-*-linux-x64.tar.gz -C "${RUNNER_TEMP}/tools"
+          echo "${RUNNER_TEMP}/tools/dart-sass" >> "${GITHUB_PATH}"
+
+          gh release download --repo gohugoio/hugo --pattern 'hugo_extended_*_linux-amd64.deb' --dir "${RUNNER_TEMP}/tools"
+          sudo dpkg -i "${RUNNER_TEMP}/tools"/hugo_extended_*_linux-amd64.deb
+          hugo version
+
+      - name: Build static gallery and user guide
+        run: |
+          task build-web
+          hugo -s docs/hugo --minify --baseURL "${{ steps.pages.outputs.base_url }}/docs/" --destination ../../dist/web/docs
+
+      - name: Verify /ntaudio/ subpath routes
+        env:
+          PAGES_BASE_URL: ${{ steps.pages.outputs.base_url }}
+        run: node --no-warnings web/test/verify_site_prefix.mjs
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist/web
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
