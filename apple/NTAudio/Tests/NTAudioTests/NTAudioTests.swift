@@ -14,6 +14,17 @@ final class NTAudioTests: XCTestCase {
         super.tearDown()
     }
 
+    private static func waitUntil(
+        timeout: TimeInterval = 2.5,
+        poll: TimeInterval = 0.04,
+        _ predicate: () -> Bool
+    ) {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !predicate() && Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(poll))
+        }
+    }
+
     func testManualRenderingContinuityClockAndInterruptionRecovery() throws {
         XCTAssertEqual(ntaudio_bridge_start_fixture(1), 0, "Go fixture bridge failed to start")
 
@@ -83,13 +94,21 @@ final class NTAudioTests: XCTestCase {
             lock.unlock()
         }
 
-        Thread.sleep(forTimeInterval: 0.45)
+        Self.waitUntil {
+            lock.lock()
+            defer { lock.unlock() }
+            return tappedFrames >= 4_800 && maxPeak > 0.01
+        }
 
         // Simulate audio session interruption & recovery while live engine is running:
         try engine.simulateInterruption(began: true)
         Thread.sleep(forTimeInterval: 0.05)
         try engine.simulateInterruption(began: false)
-        Thread.sleep(forTimeInterval: 0.25)
+        Self.waitUntil {
+            lock.lock()
+            defer { lock.unlock() }
+            return tappedFrames >= 9_600 && maxPeak > 0.01
+        }
 
         engine.removeMasterTap()
 
@@ -499,7 +518,12 @@ final class NTAudioTests: XCTestCase {
             )
         }
 
-        RunLoop.current.run(until: Date().addingTimeInterval(0.35))
+        Self.waitUntil {
+            guard engine.underlyingEngineForTesting.isRunning else { return false }
+            lock.lock()
+            defer { lock.unlock() }
+            return tappedFrames > framesAtStop + 4_800 && postConfigPeak > 0.005
+        }
 
         XCTAssertTrue(engine.underlyingEngineForTesting.isRunning, "AVAudioEngine should automatically restart on .AVAudioEngineConfigurationChange")
         lock.lock()
@@ -708,7 +732,11 @@ final class NTAudioTests: XCTestCase {
         lock.unlock()
         try liveEngine.start(mutedHardwareOutput: true)
         XCTAssertTrue(liveEngine.underlyingEngineForTesting.isRunning, "Finding 2: live start() stayed dead after failed configuration-change rebuild!")
-        RunLoop.current.run(until: Date().addingTimeInterval(0.25))
+        Self.waitUntil {
+            lock.lock()
+            defer { lock.unlock() }
+            return recoveredFrames > 4_800
+        }
 
         lock.lock()
         let gotFrames = recoveredFrames
@@ -740,7 +768,11 @@ final class NTAudioTests: XCTestCase {
             liveFrames += UInt64(pcmBuf.frameLength)
             lock.unlock()
         }
-        RunLoop.current.run(until: Date().addingTimeInterval(0.25))
+        Self.waitUntil {
+            lock.lock()
+            defer { lock.unlock() }
+            return liveFrames > 4_800
+        }
 
         lock.lock()
         let totalLive = liveFrames
@@ -882,7 +914,7 @@ final class NTAudioTests: XCTestCase {
         asyncErrEngine.injectStartFailureForTesting = { throw InjectedFailure() }
         asyncErrEngine.underlyingEngineForTesting.stop()
         NotificationCenter.default.post(name: .AVAudioEngineConfigurationChange, object: asyncErrEngine.underlyingEngineForTesting)
-        RunLoop.current.run(until: Date().addingTimeInterval(0.15))
+        Self.waitUntil { callbackErrCount >= 1 && notifErrCount >= 1 }
         XCTAssertEqual(callbackErrCount, 1, "Apple Open #2: onError callback was not invoked on async restart failure")
         XCTAssertNotNil(asyncErrEngine.lastAsyncError, "Apple Open #2: lastAsyncError was nil after async restart failure")
         XCTAssertEqual(notifErrCount, 1, "Apple Open #2: didFailAsyncRestartNotification did not fire")
@@ -989,7 +1021,11 @@ final class NTAudioTests: XCTestCase {
         }
         try unendedEngine.start(mutedHardwareOutput: true)
         XCTAssertTrue(unendedEngine.underlyingEngineForTesting.isRunning, "Apple Finding 3: start() returned early without recovering from unended interruption!")
-        RunLoop.current.run(until: Date().addingTimeInterval(0.25))
+        Self.waitUntil {
+            recLock.lock()
+            defer { recLock.unlock() }
+            return recFrames > 4_800
+        }
         recLock.lock()
         let gotRecFrames = recFrames
         recLock.unlock()
@@ -1253,7 +1289,11 @@ final class NTAudioTests: XCTestCase {
         }
         try engine.start(mutedHardwareOutput: true)
         XCTAssertTrue(engine.isRunning)
-        RunLoop.current.run(until: Date().addingTimeInterval(0.25))
+        Self.waitUntil {
+            tapLock.lock()
+            defer { tapLock.unlock() }
+            return recoveredFrames > 4_800
+        }
         tapLock.lock()
         let totalRecovered = recoveredFrames
         tapLock.unlock()

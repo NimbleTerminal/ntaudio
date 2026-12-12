@@ -29,9 +29,10 @@ import (
 )
 
 const (
-	DefaultInitialAhead = 25 * time.Millisecond
-	DefaultMinAhead     = 20 * time.Millisecond
-	DefaultMaxAhead     = 80 * time.Millisecond
+	DefaultInitialAhead     = 25 * time.Millisecond
+	DefaultNullInitialAhead = 120 * time.Millisecond
+	DefaultMinAhead         = 20 * time.Millisecond
+	DefaultMaxAhead         = 80 * time.Millisecond
 )
 
 var (

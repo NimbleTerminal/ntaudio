@@ -106,7 +106,11 @@ func (o *Output) Start(r output.Renderer, cfg output.Config) error {
 
 	initAhead := cfg.RenderAhead
 	if initAhead <= 0 {
-		initAhead = DefaultInitialAhead
+		if o.opts.NullBackend {
+			initAhead = DefaultNullInitialAhead
+		} else {
+			initAhead = DefaultInitialAhead
+		}
 	}
 	minAhead := cfg.MinRenderAhead
 	if minAhead <= 0 {
