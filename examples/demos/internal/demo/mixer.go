@@ -74,6 +74,7 @@ type mixerDemo struct {
 	chordStep  int
 	width      int
 	height     int
+	graphView  *mixerGraphView
 	statusLine string
 	closedOnce atomic.Bool
 }
@@ -191,6 +192,7 @@ func newMixerDemo(sf2Path string, nullBackend bool) (*mixerDemo, error) {
 	eng.SwapGraph(buildMixerGraph(0, 0.80, 0.80, driver, syGrand, syTine, syPad, pcmNode, synthMeter, pcmMeter, masterMeter))
 
 	host := audiokit.NewHost(nullBackend)
+	gv := newMixerGraphView(88, 14)
 	m := &mixerDemo{
 		host:        host,
 		eng:         eng,
@@ -213,7 +215,8 @@ func newMixerDemo(sf2Path string, nullBackend bool) (*mixerDemo, error) {
 		masterGain:  0.80,
 		width:       92,
 		height:      28,
-		statusLine:  "Engine.SwapGraph + 44.1k PCM stream active — press [p] to hot-swap topology!",
+		graphView:   gv,
+		statusLine:  "Engine.SwapGraph + ntnodegraph raster view active — [p] swap topology, [g] raster/grid!",
 	}
 	m.pumpPCMFeeder()
 	m.startFeederLoop()
@@ -399,6 +402,7 @@ func (m *mixerDemo) Close() error {
 func (m *mixerDemo) ActionContext() (string, []key.Binding) {
 	return "mixer", []key.Binding{
 		audiokit.Bind("p", "p", "swap graph"),
+		audiokit.Bind("g", "g", "raster/grid"),
 		audiokit.Bind(" ", "space", "play/pause"),
 		audiokit.Bind("m", "m", "chord stab"),
 		audiokit.Bind("f", "f", "flush PCM"),
@@ -438,21 +442,53 @@ func mixerTick() tea.Cmd {
 	})
 }
 
+func (m *mixerDemo) refreshGraphView() tea.Cmd {
+	if m.graphView == nil {
+		return nil
+	}
+	cols, rows := m.graphView.dimensionsForWindow(m.width, m.height)
+	return m.graphView.refresh(m.topoIdx, m.rate, m.masterGain, m.playing, cols, rows)
+}
+
 func (m *mixerDemo) Init() tea.Cmd {
-	return mixerTick()
+	var graphCmd tea.Cmd
+	if m.graphView != nil {
+		cols, rows := m.graphView.dimensionsForWindow(m.width, m.height)
+		m.graphView.cols = cols
+		m.graphView.rows = rows
+		graphCmd = m.graphView.init(m.topoIdx, m.rate, m.masterGain, m.playing)
+	}
+	return tea.Batch(mixerTick(), graphCmd)
 }
 
 func (m *mixerDemo) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	var cmds []tea.Cmd
+	if m.graphView != nil {
+		if cmd := m.graphView.update(msg, m.topoIdx, m.rate, m.masterGain, m.playing); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+	}
+
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
+		cmds = append(cmds, m.refreshGraphView())
 	case mixerTickMsg:
-		return m, mixerTick()
+		cmds = append(cmds, mixerTick())
 	case tea.KeyPressMsg:
 		switch msg.String() {
 		case "q", "ctrl+c":
+			if m.graphView != nil {
+				return m, tea.Sequence(m.graphView.closeCmd(), tea.Quit)
+			}
 			return m, tea.Quit
+		case "g":
+			if m.graphView != nil {
+				m.graphView.gridMode = !m.graphView.gridMode
+				cmds = append(cmds, m.refreshGraphView())
+				m.statusLine = fmt.Sprintf("Graph view → %s", m.graphView.modeBadge())
+			}
 		case "p":
 			m.topoIdx = (m.topoIdx + 1) % len(mixerTopologyNames)
 			next := buildMixerGraph(
@@ -463,6 +499,7 @@ func (m *mixerDemo) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			)
 			m.eng.SwapGraph(next)
 			m.swaps++
+			cmds = append(cmds, m.refreshGraphView())
 			m.statusLine = fmt.Sprintf("SwapGraph #%d → %s (live sources & voices preserved!)", m.swaps, mixerTopologyNames[m.topoIdx])
 		case " ", "space":
 			m.playing = !m.playing
@@ -484,6 +521,7 @@ func (m *mixerDemo) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.feederMu.Unlock()
 				m.statusLine = "Sequencer + PCM stream → paused"
 			}
+			cmds = append(cmds, m.refreshGraphView())
 		case "m":
 			v := m.injectChord()
 			m.statusLine = fmt.Sprintf("Queued sample-accurate chord %v → Grand Piano", v)
@@ -502,22 +540,26 @@ func (m *mixerDemo) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "[":
 			m.rate = ntaudio.ClampRate(m.rate - 0.25)
 			m.sq.SetRate(m.rate)
+			cmds = append(cmds, m.refreshGraphView())
 			m.statusLine = fmt.Sprintf("Sequencer rate → %.2fx", m.rate)
 		case "]":
 			m.rate = ntaudio.ClampRate(m.rate + 0.25)
 			m.sq.SetRate(m.rate)
+			cmds = append(cmds, m.refreshGraphView())
 			m.statusLine = fmt.Sprintf("Sequencer rate → %.2fx", m.rate)
 		case "-", "_":
 			m.masterGain = max(0.10, m.masterGain-0.15)
 			_ = m.ctrlRing.TryPush(ntaudio.ParamEvent(m.liveFrame(), mixerMasterTarget, ntaudio.ParamGain, m.masterGain))
+			cmds = append(cmds, m.refreshGraphView())
 			m.statusLine = fmt.Sprintf("Master GainRamp → %.2f", m.masterGain)
 		case "=", "+":
 			m.masterGain = min(1.50, m.masterGain+0.15)
 			_ = m.ctrlRing.TryPush(ntaudio.ParamEvent(m.liveFrame(), mixerMasterTarget, ntaudio.ParamGain, m.masterGain))
+			cmds = append(cmds, m.refreshGraphView())
 			m.statusLine = fmt.Sprintf("Master GainRamp → %.2f", m.masterGain)
 		}
 	}
-	return m, nil
+	return m, tea.Batch(cmds...)
 }
 
 func (m *mixerDemo) renderTopologyDiagram() string {
@@ -562,26 +604,35 @@ func (m *mixerDemo) View() tea.View {
 	if m.playing {
 		playBadge = audiokit.AccentStyle.Render("PLAYING")
 	}
+	viewBadge := "RASTER"
+	if m.graphView != nil {
+		viewBadge = m.graphView.modeBadge()
+	}
 
 	var b strings.Builder
 	b.WriteString(audiokit.TitleStyle.Render("03 / LIVE GRAPH & PCM MIXER") + "  " +
-		audiokit.MutedStyle.Render(m.host.BackendLabel()+" · "+m.host.StateLabel()) + "\n\n")
+		audiokit.MutedStyle.Render(m.host.BackendLabel()+" · "+m.host.StateLabel()) + "\n")
 
-	fmt.Fprintf(&b, "  Topology [%d/3]: %s   Swaps: %s   %s\n\n",
+	fmt.Fprintf(&b, "  Topology [%d/3]: %s   Swaps: %s   View: %s   %s\n",
 		m.topoIdx+1,
 		audiokit.CyanStyle.Render(mixerTopologyNames[m.topoIdx]),
 		audiokit.AccentStyle.Render(fmt.Sprintf("%d", m.swaps)),
+		audiokit.MutedStyle.Render(viewBadge),
 		playBadge,
 	)
 
-	b.WriteString(audiokit.PanelStyle.Render(m.renderTopologyDiagram()) + "\n\n")
+	if m.graphView != nil {
+		b.WriteString(m.graphView.render() + "\n")
+	} else {
+		b.WriteString(audiokit.PanelStyle.Render(m.renderTopologyDiagram()) + "\n")
+	}
 
 	fmt.Fprintf(&b, "  Seq:  audible=%s   rate=%s   master.gain=%s\n",
 		audiokit.TitleStyle.Render(fmt.Sprintf("%.2fs", seqPos)),
 		audiokit.AccentStyle.Render(fmt.Sprintf("%.2fx", m.rate)),
 		audiokit.AccentStyle.Render(fmt.Sprintf("%.2f", m.masterGain)),
 	)
-	fmt.Fprintf(&b, "  PCM:  audiblePTS=%s   fill=%s   drift=%s   underruns=%d\n\n",
+	fmt.Fprintf(&b, "  PCM:  audiblePTS=%s   fill=%s   drift=%s   underruns=%d\n",
 		audiokit.CyanStyle.Render(mediaLabel),
 		audiokit.TitleStyle.Render(fmt.Sprintf("%.0fms", bufMs)),
 		audiokit.AccentStyle.Render(fmt.Sprintf("%+.1fppm", m.pcmSrc.DriftPPM())),
@@ -591,12 +642,15 @@ func (m *mixerDemo) View() tea.View {
 	meterW := min(max(m.width-34, 18), 44)
 	b.WriteString("  " + audiokit.RenderMeterBar("Synths ", max(synSnap.PeakL, synSnap.PeakR), max(synSnap.RMSL, synSnap.RMSR), meterW) + "\n")
 	b.WriteString("  " + audiokit.RenderMeterBar("PCM Bed", max(pcmSnap.PeakL, pcmSnap.PeakR), max(pcmSnap.RMSL, pcmSnap.RMSR), meterW) + "\n")
-	b.WriteString("  " + audiokit.RenderMeterBar("Master ", max(pL, pR), max(rL, rR), meterW) + "\n\n")
+	b.WriteString("  " + audiokit.RenderMeterBar("Master ", max(pL, pR), max(rL, rR), meterW) + "\n")
 
 	fmt.Fprintf(&b, "  %s\n", audiokit.AccentStyle.Render("▸ "+m.statusLine))
-	b.WriteString(audiokit.MutedStyle.Render("  Keys: [p] SwapGraph · [space] play/pause · [m] chord stab · [f] PCM seek flush · [/] rate · [-/=] gain · [q] quit"))
+	b.WriteString(audiokit.MutedStyle.Render("  Keys: [p] SwapGraph · [g] raster/grid · [space] play/pause · [m] chord · [f] PCM flush · [/] rate · [-/=] gain · [q] quit"))
 
 	v := tea.NewView(b.String())
 	v.AltScreen = true
+	if m.graphView != nil {
+		v.Images = m.graphView.teaImages(2, 2)
+	}
 	return v
 }

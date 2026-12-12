@@ -22,6 +22,8 @@ import (
 	"nimbleterminal.dev/ntaudio/midi"
 	"nimbleterminal.dev/ntaudio/seq"
 	"nimbleterminal.dev/ntaudio/source/pcm"
+	nodegraph "nimbleterminal.dev/ntnodegraph"
+	"nimbleterminal.dev/ntnodegraph/editor"
 )
 
 type testKeyMap struct{ b []key.Binding }
@@ -79,9 +81,27 @@ func TestStudioFixturesAndDemosAndActions(t *testing.T) {
 	}
 	defer mixM.Close()
 
-	// Exercise live SwapGraph across all 3 mixer topologies + PCM seek flush:
-	for range 3 {
+	// Exercise live SwapGraph across all 3 mixer topologies + raster/grid toggle + PCM seek flush:
+	for topo := range 3 {
+		spec := buildMixerNodeGraphSpec(topo, 1.0, 0.80, true, mixM.graphView.reg, mixM.graphView.layoutOpts)
+		if _, err := nodegraph.Validate(spec, mixM.graphView.reg, nodegraph.ValidateOptions{}); err != nil {
+			t.Fatalf("mixer topology %d failed ntnodegraph.Validate: %v", topo, err)
+		}
+		sc := editor.BuildSceneWithOptions(spec, mixM.graphView.reg, editor.Selection{}, nil, editor.SceneOptions{Layout: mixM.graphView.layoutOpts})
+		cam := fitMixerCamera(sc.WorldBounds, 880, 280)
+		img := editor.RenderSceneVector(sc, cam, 880, 280, mixM.graphView.theme, "RASTER")
+		if img == nil || img.Bounds().Dx() != 880 || img.Bounds().Dy() != 280 {
+			t.Fatalf("mixer topology %d RenderSceneVector returned unexpected image", topo)
+		}
 		_, _ = mixM.Update(tea.KeyPressMsg{Code: 'p', Text: "p"})
+	}
+	_, _ = mixM.Update(tea.KeyPressMsg{Code: 'g', Text: "g"})
+	if !mixM.graphView.gridMode || !strings.Contains(mixM.View().Content, "GRID") {
+		t.Fatal("expected [g] to toggle mixer graph view to GRID mode")
+	}
+	_, _ = mixM.Update(tea.KeyPressMsg{Code: 'g', Text: "g"})
+	if mixM.graphView.gridMode {
+		t.Fatal("expected second [g] to restore RASTER mode")
 	}
 	_, _ = mixM.Update(tea.KeyPressMsg{Code: 'f', Text: "f"})
 	if mixM.swaps != 3 || mixM.flushes != 1 {
@@ -707,5 +727,55 @@ func TestStudioSongDamperPedalLiftsSpanMultipleSynthBlocks(t *testing.T) {
 			t.Fatalf("damper lift #%d at %v re-pressed after %v, want >= %v so voices release cleanly",
 				i, ev.Time, gap, minLiftGap)
 		}
+	}
+}
+
+func TestMixerGraphCoalescedAsyncRaster(t *testing.T) {
+	mixM, err := newMixerDemo("", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mixM.Close()
+
+	beforeRasters := mixM.graphView.rasterCount.Load()
+	var burstCmds []tea.Cmd
+	for range 5 {
+		_, cmd := mixM.Update(tea.KeyPressMsg{Code: '=', Text: "="})
+		burstCmds = append(burstCmds, cmd)
+	}
+	if mixM.graphView.rasterCount.Load() != beforeRasters {
+		t.Fatal("expected Update([=]) to defer vector rasterization to tea.Cmd rather than blocking Update")
+	}
+
+	var applyCmds func(tea.Cmd)
+	applyCmds = func(c tea.Cmd) {
+		if c == nil {
+			return
+		}
+		msg := c()
+		if msg == nil {
+			return
+		}
+		if batch, ok := msg.(tea.BatchMsg); ok {
+			for _, sub := range batch {
+				applyCmds(sub)
+			}
+			return
+		}
+		_, next := mixM.Update(msg)
+		applyCmds(next)
+	}
+	for _, c := range burstCmds {
+		applyCmds(c)
+	}
+	if got := mixM.graphView.rasterCount.Load(); got != beforeRasters+1 {
+		t.Fatalf("expected 5-key burst to coalesce into 1 vector rasterization, got %d (before=%d)", got, beforeRasters)
+	}
+
+	// Now masterGain is clamped at 1.50; another [=] key press leaves labels unchanged and must schedule 0 rasters:
+	_, clampedCmd := mixM.Update(tea.KeyPressMsg{Code: '=', Text: "="})
+	applyCmds(clampedCmd)
+	if got := mixM.graphView.rasterCount.Load(); got != beforeRasters+1 {
+		t.Fatalf("expected clamped [=] key press with unchanged label to skip rasterization, got %d", got)
 	}
 }
