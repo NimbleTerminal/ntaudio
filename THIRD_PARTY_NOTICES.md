@@ -74,7 +74,7 @@ SOFTWARE.
 ---
 
 ### `nimbleterminal.dev/ntmediabox/pkg/mediabox` (`source/mediabox` only)
-- **Version:** `v0.2.0`
+- **Version:** `v0.3.0`
 - **License:** MIT License
 - **Copyright:** Copyright (c) 2026 Neomantra Corp.
 - **Usage:** Wire protocol and `AudioSink`/`AudioClock` interfaces imported solely by `source/mediabox`. `ntaudio` never imports root `nimbleterminal.dev/ntmediabox` or `nimbleterminal.dev/ntconfine`.
