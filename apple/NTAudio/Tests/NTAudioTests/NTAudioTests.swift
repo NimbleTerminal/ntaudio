@@ -231,11 +231,8 @@ final class NTAudioTests: XCTestCase {
         XCTAssertEqual(engine.streamUnderruns(streamID: 1), 0, "Expected 0 mono stream ring underruns")
         XCTAssertGreaterThan(syncedEvents, 0, "Expected 90 Hz visual key taps to fire")
         XCTAssertLessThan(maxSyncMs, 11.2, "Expected visual-to-audible sync < 1 frame at 90 Hz (11.11ms)")
-        #if os(iOS)
-        let minEarRatio = 1.20 // iOS .HRTFHQ yields ~1.275x (+2.1 dB) ILD at 45 deg
-        #else
-        let minEarRatio = 1.30
-        #endif
+        // Apple .HRTFHQ (iOS 17+, visionOS, and macOS 15+) yields ~1.275x (+2.1 dB) ILD at 45 deg.
+        let minEarRatio = 1.20
         XCTAssertGreaterThan(sumSqR1, sumSqL1 * minEarRatio, "Expected head turn left (+45 deg) to localize piano toward Right ear")
         XCTAssertGreaterThan(sumSqL2, sumSqR2 * minEarRatio, "Expected head turn right (-45 deg) to localize piano toward Left ear")
 
