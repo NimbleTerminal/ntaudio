@@ -1,0 +1,44 @@
+# Copyright (c) 2026 Neomantra Corp.
+# SPDX-License-Identifier: MIT
+
+# Binaries & archives
+/ntaudio
+*.exe
+*.dll
+*.so
+*.dylib
+*.a
+*.wasm
+
+# Test & build outputs
+*.test
+*.out
+/dist/
+/web/node_modules/
+/web/dist/
+/web/LICENSE
+/web/THIRD_PARTY_NOTICES.md
+/.build/
+/.swiftpm/
+/apple/NTAudio/.build/
+/apple/NTAudio/.swiftpm/
+
+# Never commit SoundFont binaries, private MIDI recordings, or scratch WAVs
+*.sf2
+*.sf2.sha256
+*.sf3
+*.sfz
+*.wav
+/testdata/soundfonts/
+/testdata/local/
+# Local workspace, agent/superpowers, & signing files
+go.work
+go.work.sum
+.superpowers/
+.claude/
+.worktrees/
+/docs/plans/
+/docs/specs/
+/docs/superpowers/
+**/Signing.local.xcconfig
+.DS_Store
