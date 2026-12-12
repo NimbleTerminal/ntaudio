@@ -1,0 +1,57 @@
+{
+  "name": "@nimbleterminal/ntaudio",
+  "version": "0.1.0",
+  "description": "Real-time SoundFont 2 synthesis, sample-accurate MIDI/OSC sequencing, 3D spatial mixing, and microphone capture for the browser via WebAssembly and AudioWorklet",
+  "type": "module",
+  "main": "./dist/index.js",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./worklet": "./dist/ntaudio-worklet.js",
+    "./worker": "./dist/ntaudio-worker.js",
+    "./ntaudio.wasm": "./dist/ntaudio.wasm",
+    "./wasm_exec.js": "./dist/wasm_exec.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md"
+  ],
+  "keywords": [
+    "audio",
+    "webaudio",
+    "audioworklet",
+    "soundfont",
+    "sf2",
+    "midi",
+    "osc",
+    "spatial-audio",
+    "synthesizer",
+    "wasm",
+    "webassembly"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/NimbleTerminal/ntaudio.git",
+    "directory": "web"
+  },
+  "bugs": "https://github.com/NimbleTerminal/ntaudio/issues",
+  "homepage": "https://nimbleterminal.github.io/ntaudio/",
+  "license": "MIT",
+  "author": "Neomantra Corp.",
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "serve": "node ./serve.mjs --isolated",
+    "serve:fallback": "node ./serve.mjs --no-isolated",
+    "test:node": "node ./test/node_worker_test.mjs",
+    "test:browser": "node ./test/browser_test.mjs"
+  }
+}

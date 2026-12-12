@@ -1,0 +1,387 @@
+<!DOCTYPE html>
+<!-- Copyright (c) 2026 Neomantra Corp. -->
+<!-- SPDX-License-Identifier: MIT -->
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ntaudio Web Player</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0d1117;
+      --panel: #161b22;
+      --border: #30363d;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --accent: #58a6ff;
+      --ok: #3fb950;
+      --warn: #d29922;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 24px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      background: var(--bg);
+      color: var(--text);
+    }
+    .card {
+      max-width: 920px;
+      margin: 0 auto;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 20px;
+    }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+      margin-bottom: 16px;
+    }
+    h1 { font-size: 18px; margin: 0; }
+    .badges { display: flex; gap: 8px; flex-wrap: wrap; }
+    .badge {
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      border: 1px solid var(--border);
+      background: #0d1117;
+    }
+    .badge.ok { border-color: var(--ok); color: var(--ok); }
+    .badge.warn { border-color: var(--warn); color: var(--warn); }
+    #gestureBanner {
+      display: none;
+      width: 100%;
+      padding: 12px 16px;
+      margin-bottom: 16px;
+      background: #1f2d3d;
+      border: 1px solid var(--accent);
+      border-radius: 8px;
+      color: var(--text);
+      font: inherit;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-bottom: 14px;
+    }
+    button, label.file-btn {
+      padding: 7px 14px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: #21262d;
+      color: var(--text);
+      font: inherit;
+      font-size: 13px;
+      cursor: pointer;
+    }
+    button:hover, label.file-btn:hover { border-color: var(--accent); }
+    input[type="file"] { display: none; }
+    input[type="range"] { flex: 1; min-width: 180px; }
+    .meters {
+      display: grid;
+      grid-template-columns: 32px 1fr 90px;
+      gap: 6px 10px;
+      align-items: center;
+      font-size: 12px;
+      margin-bottom: 16px;
+    }
+    .meter-track {
+      height: 10px;
+      background: #0d1117;
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      overflow: hidden;
+    }
+    .meter-fill {
+      height: 100%;
+      width: 0%;
+      background: linear-gradient(90deg, #3fb950 0%, #58a6ff 75%, #f85149 100%);
+      transition: width 40ms linear;
+    }
+    canvas#piano {
+      width: 100%;
+      height: 110px;
+      display: block;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: #090d12;
+      touch-action: none;
+    }
+    .meta {
+      margin-top: 12px;
+      font-size: 12px;
+      color: var(--muted);
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <header>
+      <h1>ntaudio Web Player</h1>
+      <div class="badges">
+        <span id="modeBadge" class="badge">booting...</span>
+        <span id="stateBadge" class="badge warn">suspended</span>
+        <span id="underrunBadge" class="badge ok">underruns: 0</span>
+      </div>
+    </header>
+
+    <button id="gestureBanner">Click to Enable Audio (AudioContext suspended)</button>
+
+    <div class="row">
+      <button id="btnPlay">Play</button>
+      <button id="btnPause">Pause</button>
+      <button id="btnStop">Stop</button>
+      <label><input type="checkbox" id="chkLoop" /> Loop</label>
+      <label><input type="checkbox" id="chkTrim" checked /> Trim Silence</label>
+      <label>Rate <input type="range" id="rngRate" min="0.25" max="2.0" step="0.05" value="1.0" style="width:100px;min-width:80px" /> <span id="lblRate">1.00x</span></label>
+    </div>
+
+    <div class="row">
+      <span id="lblTime">00:00.0 / 00:00.0</span>
+      <input type="range" id="rngSeek" min="0" max="1000" value="0" />
+    </div>
+
+    <div class="row">
+      <button id="btnDemo">Load Built-in Fixture</button>
+      <label class="file-btn">Open .mid <input type="file" id="fileMid" accept=".mid,.midi" /></label>
+      <label class="file-btn">Open .sf2 <input type="file" id="fileSf2" accept=".sf2" /></label>
+      <span id="lblProgress" style="font-size:12px;color:var(--muted)"></span>
+    </div>
+
+    <div class="meters">
+      <span>L</span>
+      <div class="meter-track"><div id="meterL" class="meter-fill"></div></div>
+      <span id="dbL">-inf dBFS</span>
+      <span>R</span>
+      <div class="meter-track"><div id="meterR" class="meter-fill"></div></div>
+      <span id="dbR">-inf dBFS</span>
+    </div>
+
+    <canvas id="piano" width="880" height="110"></canvas>
+
+    <div class="meta">
+      <span id="lblLatency">ahead: -- ms | total latency: -- ms</span>
+      <span id="lblSong">ready</span>
+    </div>
+  </div>
+
+  <script type="module">
+    import { createNtAudio } from "../dist/index.js";
+
+    const params = new URLSearchParams(location.search);
+    const forceMessagePort = params.get("mode") === "messageport";
+    const sf2Param = params.get("sf2") || "";
+    const midParam = params.get("mid") || "";
+
+    const elMode = document.getElementById("modeBadge");
+    const elState = document.getElementById("stateBadge");
+    const elUnderruns = document.getElementById("underrunBadge");
+    const elBanner = document.getElementById("gestureBanner");
+    const elProgress = document.getElementById("lblProgress");
+    const elSong = document.getElementById("lblSong");
+    const elTime = document.getElementById("lblTime");
+    const elLatency = document.getElementById("lblLatency");
+    const elSeek = document.getElementById("rngSeek");
+    const elRate = document.getElementById("rngRate");
+    const elLblRate = document.getElementById("lblRate");
+    const elLoop = document.getElementById("chkLoop");
+    const elTrim = document.getElementById("chkTrim");
+    const elMeterL = document.getElementById("meterL");
+    const elMeterR = document.getElementById("meterR");
+    const elDbL = document.getElementById("dbL");
+    const elDbR = document.getElementById("dbR");
+    const canvas = document.getElementById("piano");
+    const ctx2d = canvas.getContext("2d");
+
+    let visualEvents = [];
+    let liveHeldKeys = new Set();
+    let scrubbing = false;
+    let songDur = 0;
+
+    function updateStateUI(st) {
+      elState.textContent = st;
+      elState.className = "badge " + (st === "running" ? "ok" : "warn");
+      elBanner.style.display = st === "running" ? "none" : "block";
+    }
+
+    function fmtTime(sec) {
+      const ms = Math.max(0, Math.round(sec * 1000));
+      const m = Math.floor(ms / 60000);
+      const s = Math.floor((ms % 60000) / 1000);
+      const t = Math.floor((ms % 1000) / 100);
+      return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}.${t}`;
+    }
+
+    function ampToPct(a) {
+      if (a <= 1e-5) return 0;
+      const db = 20 * Math.log10(a);
+      return Math.max(0, Math.min(100, ((db + 60) / 60) * 100));
+    }
+
+    function fmtDb(a) {
+      if (a <= 1e-5) return "-inf dBFS";
+      return `${(20 * Math.log10(a)).toFixed(1)} dBFS`;
+    }
+
+    const audio = await createNtAudio({
+      soundfontUrl: sf2Param || undefined,
+      forceMessagePort,
+      onProgress: (p) => {
+        if (p.cached) {
+          elProgress.textContent = `SF2 cached (${(p.loaded / 1048576).toFixed(1)} MiB)`;
+        } else if (p.total > 0) {
+          elProgress.textContent = `Downloading SF2: ${Math.round((p.loaded / p.total) * 100)}%`;
+        } else {
+          elProgress.textContent = `Loaded ${(p.loaded / 1048576).toFixed(1)} MiB`;
+        }
+      },
+      onStateChange: updateStateUI,
+    });
+
+    // Expose on window for automated Playwright integration harness:
+    window.__ntaudio = audio;
+    window.__ntaudioVisualEvents = () => visualEvents;
+
+    elMode.textContent = audio.mode === "sab" ? "SharedArrayBuffer (60ms)" : "MessagePort (100ms)";
+    elMode.className = "badge ok";
+    updateStateUI(audio.state);
+
+    if (!sf2Param && !midParam) {
+      const info = await audio.loadBuiltinDemo();
+      visualEvents = info.events || [];
+      songDur = info.durationSec;
+      elSong.textContent = `Built-in fixture (${info.noteCount} notes, ${songDur.toFixed(2)}s)`;
+    } else if (midParam) {
+      const info = await audio.loadMidi(midParam, { trimSilence: elTrim.checked });
+      visualEvents = info.events || [];
+      songDur = info.durationSec;
+      elSong.textContent = `${midParam} (${info.noteCount} notes, ${songDur.toFixed(2)}s)`;
+    }
+
+    elBanner.onclick = () => audio.resume();
+    document.getElementById("btnPlay").onclick = async () => {
+      await audio.resume();
+      await audio.play();
+    };
+    document.getElementById("btnPause").onclick = () => audio.pause();
+    document.getElementById("btnStop").onclick = () => audio.stop();
+    document.getElementById("btnDemo").onclick = async () => {
+      const info = await audio.loadBuiltinDemo();
+      visualEvents = info.events || [];
+      songDur = info.durationSec;
+      elSong.textContent = `Built-in fixture (${info.noteCount} notes, ${songDur.toFixed(2)}s)`;
+    };
+
+    elLoop.onchange = () => {
+      if (songDur > 0.002) {
+        audio.setLoop(0, songDur, elLoop.checked);
+      }
+    };
+    elRate.oninput = () => {
+      const r = Number(elRate.value);
+      elLblRate.textContent = `${r.toFixed(2)}x`;
+      audio.setRate(r);
+    };
+    elSeek.onmousedown = () => { scrubbing = true; };
+    elSeek.onchange = () => {
+      const target = (Number(elSeek.value) / 1000) * songDur;
+      scrubbing = false;
+      audio.seek(target);
+    };
+
+    document.getElementById("fileSf2").onchange = async (e) => {
+      const f = e.target.files?.[0];
+      if (!f) return;
+      const res = await audio.loadSoundFont(await f.arrayBuffer());
+      elProgress.textContent = `SF2: ${res.name} (${res.presetCount} presets)`;
+    };
+    document.getElementById("fileMid").onchange = async (e) => {
+      const f = e.target.files?.[0];
+      if (!f) return;
+      const info = await audio.loadMidi(await f.arrayBuffer(), { trimSilence: elTrim.checked });
+      visualEvents = info.events || [];
+      songDur = info.durationSec;
+      elSong.textContent = `${f.name} (${info.noteCount} notes, ${songDur.toFixed(2)}s)`;
+    };
+
+    // Interactive 88-key keyboard (A0=21 .. C8=108):
+    let pointerDownKey = -1;
+    canvas.addEventListener("pointerdown", async (ev) => {
+      await audio.resume();
+      const rect = canvas.getBoundingClientRect();
+      const x = (ev.clientX - rect.left) / rect.width;
+      const key = Math.max(21, Math.min(108, Math.floor(21 + x * 88)));
+      pointerDownKey = key;
+      liveHeldKeys.add(key);
+      audio.noteOn(key, 100, 0);
+    });
+    const releasePointerKey = () => {
+      if (pointerDownKey >= 0) {
+        liveHeldKeys.delete(pointerDownKey);
+        audio.noteOff(pointerDownKey, 0);
+        pointerDownKey = -1;
+      }
+    };
+    window.addEventListener("pointerup", releasePointerKey);
+    canvas.addEventListener("pointerleave", releasePointerKey);
+
+    function drawKeyboard(posSec, playing) {
+      ctx2d.clearRect(0, 0, canvas.width, canvas.height);
+      const active = new Set(liveHeldKeys);
+      if (playing && visualEvents.length > 0) {
+        for (let i = 0; i < visualEvents.length; i++) {
+          const ev = visualEvents[i];
+          if (ev.t > posSec) break;
+          if (ev.on) active.add(ev.key);
+          else active.delete(ev.key);
+        }
+      }
+      const w = canvas.width / 88;
+      for (let i = 0; i < 88; i++) {
+        const midiKey = 21 + i;
+        const pc = midiKey % 12;
+        const isBlack = pc === 1 || pc === 3 || pc === 6 || pc === 8 || pc === 10;
+        const lit = active.has(midiKey);
+        ctx2d.fillStyle = lit ? "#58a6ff" : isBlack ? "#1c2128" : "#d0d7de";
+        ctx2d.fillRect(i * w + 0.5, 0, Math.max(1, w - 1), isBlack ? 68 : 110);
+      }
+    }
+
+    async function tickUI() {
+      try {
+        const st = await audio.getStatus();
+        songDur = st.durationSec || songDur;
+        elTime.textContent = `${fmtTime(st.positionSec)} / ${fmtTime(songDur)}`;
+        if (!scrubbing && songDur > 0) {
+          elSeek.value = String(Math.round((st.positionSec / songDur) * 1000));
+        }
+        elMeterL.style.width = `${ampToPct(st.peakL)}%`;
+        elMeterR.style.width = `${ampToPct(st.peakR)}%`;
+        elDbL.textContent = fmtDb(st.peakL);
+        elDbR.textContent = fmtDb(st.peakR);
+        elUnderruns.textContent = `underruns: ${st.underruns}`;
+        elUnderruns.className = "badge " + (st.underruns === 0 ? "ok" : "warn");
+        elLatency.textContent = `ahead: ${st.renderAheadMs.toFixed(1)} ms | total latency: ${st.latencyMs.toFixed(1)} ms`;
+        drawKeyboard(st.positionSec, st.playing);
+      } catch {
+        // Disposed or shutting down.
+      }
+      requestAnimationFrame(tickUI);
+    }
+    requestAnimationFrame(tickUI);
+  </script>
+</body>
+</html>

@@ -1,0 +1,179 @@
+<!-- Copyright (c) 2026 Neomantra Corp. -->
+<!-- SPDX-License-Identifier: MIT -->
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>ntaudio — 3D Spatial Piano Scene</title>
+  <style>
+    body { margin: 0; background: #0c1017; color: #e2e8f0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; overflow: hidden; }
+    #hud { position: absolute; top: 12px; left: 14px; background: rgba(15, 23, 42, 0.85); border: 1px solid #334155; border-radius: 8px; padding: 12px 16px; z-index: 10; max-width: 480px; }
+    button, input { font: inherit; font-size: 12px; background: #1e293b; color: #f8fafc; border: 1px solid #475569; border-radius: 4px; padding: 5px 10px; cursor: pointer; margin: 2px; }
+    button:hover { background: #334155; }
+    .stat { font-size: 12px; color: #94a3b8; margin-top: 6px; line-height: 1.45; }
+    canvas { display: block; width: 100vw; height: 100vh; }
+  </style>
+</head>
+<body>
+  <div id="hud">
+    <div><strong>ntaudio 3D Spatial Piano Scene</strong></div>
+    <div style="margin-top:8px;">
+      <button id="btnEnable">Click to Enable Audio</button>
+      <button id="btnPlay">Play</button>
+      <button id="btnPause">Pause</button>
+      <button id="btnOsc">Connect OSC Bridge</button>
+      <input id="oscUrl" value="ws://127.0.0.1:9080/osc" size="22">
+    </div>
+    <div class="stat" id="telemetry">Drag mouse to orbit/turn head around piano | Scroll to adjust distance</div>
+  </div>
+  <canvas id="viewport"></canvas>
+
+  <script type="module">
+    const sdkRelPath = location.pathname.includes("/examples/piano-scene/web/")
+      ? "../../../web/dist/index.js"
+      : "../dist/index.js";
+    const { createNtAudio } = await import(new URL(sdkRelPath, location.href).href);
+
+    const canvas = document.getElementById("viewport");
+    const ctx2d = canvas.getContext("2d");
+    const telemetryEl = document.getElementById("telemetry");
+
+    let audio = null;
+    let keyGeom = [];
+    let azimuthDeg = 0;
+    let radiusM = 2.8;
+    let headYawDeg = 0;
+    let dragging = false;
+    let lastX = 0;
+
+    function resize() {
+      canvas.width = window.innerWidth * devicePixelRatio;
+      canvas.height = window.innerHeight * devicePixelRatio;
+    }
+    window.addEventListener("resize", resize);
+    resize();
+
+    canvas.addEventListener("pointerdown", (e) => { dragging = true; lastX = e.clientX; });
+    window.addEventListener("pointerup", () => { dragging = false; });
+    window.addEventListener("pointermove", (e) => {
+      if (!dragging) return;
+      const dx = e.clientX - lastX;
+      lastX = e.clientX;
+      if (e.shiftKey) headYawDeg = Math.max(-85, Math.min(85, headYawDeg + dx * 0.4));
+      else azimuthDeg = (azimuthDeg + dx * 0.45) % 360;
+    });
+    canvas.addEventListener("wheel", (e) => {
+      radiusM = Math.max(0.8, Math.min(12.0, radiusM + e.deltaY * 0.003));
+    });
+
+    let bootPromise = null;
+    let frameLoopStarted = false;
+    async function boot() {
+      let created = null;
+      try {
+        created = await createNtAudio();
+        await created.loadBuiltinDemo();
+        const sceneInfo = await created.enablePianoScene();
+        audio = created;
+        keyGeom = sceneInfo.keys;
+        window.__pianoScene = { audio, setPose(az, r, yaw) { azimuthDeg = az; radiusM = r; headYawDeg = yaw; } };
+        if (!frameLoopStarted) {
+          frameLoopStarted = true;
+          requestAnimationFrame(frameLoop);
+        }
+      } catch (err) {
+        bootPromise = null;
+        if (created) {
+          await created.dispose().catch(() => {});
+        }
+        telemetryEl.textContent = `Boot error: ${err?.message || err}`;
+        throw err;
+      }
+    }
+    function ensureBoot() {
+      if (!bootPromise) bootPromise = boot();
+      return bootPromise;
+    }
+
+    document.getElementById("btnEnable").onclick = async () => {
+      try {
+        await ensureBoot();
+        await audio.resume();
+        await audio.play();
+      } catch {
+        // Error surfaced in telemetryEl; next click retries boot cleanly.
+      }
+    };
+    document.getElementById("btnPlay").onclick = () => audio?.play();
+    document.getElementById("btnPause").onclick = () => audio?.pause();
+    document.getElementById("btnOsc").onclick = () => audio?.connectOsc(document.getElementById("oscUrl").value);
+
+    function project3D(x, y, z, w, h) {
+      const az = azimuthDeg * Math.PI / 180;
+      const dx = x - radiusM * Math.sin(az);
+      const dy = y + radiusM * Math.cos(az);
+      const lookYaw = (-azimuthDeg + headYawDeg) * Math.PI / 180;
+      const cosL = Math.cos(lookYaw), sinL = Math.sin(lookYaw);
+      const rx = dx * cosL - dy * sinL;
+      const ry = dx * sinL + dy * cosL;
+      const rz = z - 0.35;
+      const depth = Math.max(0.35, ry);
+      const f = Math.min(w, h) * 0.95;
+      return { sx: w * 0.5 + (rx / depth) * f, sy: h * 0.56 - (rz / depth) * f, depth };
+    }
+
+    async function frameLoop() {
+      if (audio) {
+        try {
+          const snap = await audio.stepPianoScene(azimuthDeg, radiusM, headYawDeg);
+          const w = canvas.width, h = canvas.height;
+          ctx2d.fillStyle = "#0c1017";
+          ctx2d.fillRect(0, 0, w, h);
+
+          // Draw 88 3D keys (whites first, then blacks on top):
+          for (const passBlack of [false, true]) {
+            for (let i = 0; i < keyGeom.length; i++) {
+              const k = keyGeom[i];
+              if (k.black !== passBlack) continue;
+              const dep = snap.keyAngles[i] || 0;
+              const dropZ = -Math.sin(dep) * k.l;
+              const pBack = project3D(k.x, k.l * 0.5, k.h, w, h);
+              const pFront = project3D(k.x, -k.l * 0.5, k.h + dropZ, w, h);
+              ctx2d.strokeStyle = dep > 0 ? "#38bdf8" : (k.black ? "#1e293b" : "#f1f5f9");
+              ctx2d.lineWidth = Math.max(2, (k.w / Math.max(0.5, pFront.depth)) * Math.min(w, h) * 0.88);
+              ctx2d.beginPath();
+              ctx2d.moveTo(pBack.sx, pBack.sy);
+              ctx2d.lineTo(pFront.sx, pFront.sy);
+              ctx2d.stroke();
+            }
+          }
+
+          // Draw 3 brass pedals below keyboard:
+          const pedals = [snap.pedalSoft, snap.pedalSostenuto, snap.pedalSustain];
+          for (let p = 0; p < 3; p++) {
+            const px = (p - 1) * 0.08;
+            const top = project3D(px, -0.02, -0.45, w, h);
+            const tip = project3D(px, -0.10, -0.47 - pedals[p] * 0.03, w, h);
+            ctx2d.strokeStyle = pedals[p] > 0.05 ? "#fbbf24" : "#92400e";
+            ctx2d.lineWidth = 8;
+            ctx2d.beginPath();
+            ctx2d.moveTo(top.sx, top.sy);
+            ctx2d.lineTo(tip.sx, tip.sy);
+            ctx2d.stroke();
+          }
+
+          telemetryEl.textContent =
+            `Pos ${snap.positionSec.toFixed(2)}s/${snap.durationSec.toFixed(2)}s | Keys ${snap.activeKeyCount} | ` +
+            `Gain ${snap.emitterGain.toFixed(2)} | L ${snap.peakL.toFixed(3)} R ${snap.peakR.toFixed(3)} | ` +
+            `MaxSync ${snap.maxSyncErrorMs.toFixed(2)}ms`;
+        } catch (err) {
+          telemetryEl.textContent = `Frame step error: ${err?.message || err}`;
+        }
+      }
+      requestAnimationFrame(frameLoop);
+    }
+
+    ensureBoot().catch(() => {});
+  </script>
+</body>
+</html>
