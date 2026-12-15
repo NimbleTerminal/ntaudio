@@ -1,6 +1,6 @@
 {
   "name": "@nimbleterminal/ntaudio",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Real-time SoundFont 2 synthesis, sample-accurate MIDI/OSC sequencing, 3D spatial mixing, and microphone capture for the browser via WebAssembly and AudioWorklet",
   "type": "module",
   "main": "./dist/index.js",
