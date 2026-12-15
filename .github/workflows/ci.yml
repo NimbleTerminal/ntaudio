@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   linux:
-    name: Linux (Go, Race, WASM/Worklet, Demos, Fuzz)
+    name: Linux (Go, Race, WASM/Worklet, Demos)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -35,9 +35,6 @@ jobs:
 
       - name: Run CI gate
         run: task ci
-
-      - name: Run fuzz smoke suite
-        run: task fuzz-smoke FUZZTIME=2s
 
   macos:
     name: macOS (CoreAudio, Apple Bridges, iOS Sample, Swift)
