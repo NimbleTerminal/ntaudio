@@ -27,6 +27,7 @@ ntaudio_ma_handle *ntaudio_ma_open(
 int         ntaudio_ma_start(ntaudio_ma_handle *h);
 void        ntaudio_ma_close(ntaudio_ma_handle *h);
 const char *ntaudio_ma_backend_name(ntaudio_ma_handle *h);
+int         ntaudio_ma_is_null(ntaudio_ma_handle *h);
 uint32_t    ntaudio_ma_sample_rate(ntaudio_ma_handle *h);
 uint32_t    ntaudio_ma_period_frames(ntaudio_ma_handle *h);
 uint32_t    ntaudio_ma_output_latency_frames(ntaudio_ma_handle *h);

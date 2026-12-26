@@ -27,6 +27,10 @@ func (o *Output) Start(_ output.Renderer, _ output.Config) error {
 	return ErrUnsupportedPlatform
 }
 
+// HasDevice reports whether the output is playing through an audio device,
+// which a build without a desktop backend never does.
+func (o *Output) HasDevice() bool { return false }
+
 func (o *Output) Stop() error          { return nil }
 func (o *Output) Clock() ntaudio.Clock { return o.clk }
 func (o *Output) SampleRate() int      { return ntaudio.SampleRate }

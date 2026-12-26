@@ -9,6 +9,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 
 	"nimbleterminal.dev/ntaudio"
 	"nimbleterminal.dev/ntaudio/input"
@@ -21,6 +22,8 @@ import (
 type Host struct {
 	out  *miniaudio.Output
 	null bool
+
+	started atomic.Bool
 }
 
 func NewHost(headlessNull bool) *Host {
@@ -31,10 +34,12 @@ func NewHost(headlessNull bool) *Host {
 }
 
 func (h *Host) Start(r output.Renderer) error {
-	return h.out.Start(r, output.Config{
+	err := h.out.Start(r, output.Config{
 		SampleRate:   ntaudio.SampleRate,
 		PeriodFrames: 256,
 	})
+	h.started.Store(err == nil)
+	return err
 }
 
 func (h *Host) Clock() ntaudio.Clock {
@@ -44,6 +49,9 @@ func (h *Host) Clock() ntaudio.Clock {
 func (h *Host) BackendLabel() string {
 	if h.null {
 		return "miniaudio (null timer)"
+	}
+	if h.started.Load() && !h.out.HasDevice() {
+		return "miniaudio (no audio device, silent)"
 	}
 	return "miniaudio (ring)"
 }

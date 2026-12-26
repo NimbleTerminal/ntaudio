@@ -251,3 +251,52 @@ func TestNullBackendConcurrentStopNeverPanics(t *testing.T) {
 		wg.Wait()
 	}
 }
+
+type silentRenderer struct{}
+
+func (silentRenderer) Render(_ uint64, left, right []float32) {
+	clear(left)
+	clear(right)
+}
+
+func (silentRenderer) RenderStream(_ ntaudio.StreamID, _ uint64, mono []float32) { clear(mono) }
+
+func TestHasDeviceIsFalseOnTheNullBackend(t *testing.T) {
+	out := NewWithOptions(Options{NullBackend: true})
+	if out.HasDevice() {
+		t.Error("HasDevice before Start")
+	}
+	if err := out.Start(silentRenderer{}, output.Config{}); err != nil {
+		t.Fatal(err)
+	}
+	if out.HasDevice() {
+		t.Error("HasDevice on the null backend")
+	}
+	if err := out.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if out.HasDevice() {
+		t.Error("HasDevice after Stop")
+	}
+}
+
+// With no audio library to load, as in most containers, Start succeeds on
+// miniaudio's null backend without having been asked to. HasDevice must tell that
+// apart from a device that plays, whichever this machine has.
+func TestHasDeviceMatchesTheBackendThatOpened(t *testing.T) {
+	out := New()
+	if err := out.Start(silentRenderer{}, output.Config{}); err != nil {
+		t.Skipf("no backend opens here: %v", err)
+	}
+	backend, has := out.Stats().Backend, out.HasDevice()
+	if err := out.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("backend %q, HasDevice %v", backend, has)
+	if want := backend != "Null"; has != want {
+		t.Errorf("HasDevice = %v on backend %q, want %v", has, backend, want)
+	}
+	if out.HasDevice() {
+		t.Error("HasDevice after Stop")
+	}
+}

@@ -153,6 +153,13 @@ func (h *PlaybackHandle) BackendName() string {
 	return C.GoString(C.ntaudio_ma_backend_name(h.ptr))
 }
 
+// IsNull reports whether playback runs on miniaudio's timer-driven null
+// backend, which plays nothing. The default backend list falls back to it on a
+// machine with no audio library to load.
+func (h *PlaybackHandle) IsNull() bool {
+	return h == nil || h.ptr == nil || C.ntaudio_ma_is_null(h.ptr) != 0
+}
+
 func (h *PlaybackHandle) SampleRate() int {
 	if h == nil || h.ptr == nil {
 		return 0

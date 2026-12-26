@@ -17,6 +17,31 @@ By default, Go never executes inside a platform audio callback. Every live backe
 | `output/apple` + `NTAudio` | `visionOS`, `iOS`, `macOS` | `480f` (`10.0 ms`) | `40 ms` (`30–120 ms`) | `c-archive` C ABI + Swift `AVAudioEngine` (`.stereo` or `.systemSpatialized` HRTF) |
 | `output/offline` | Any (`CGO_ENABLED=0`) | Configurable | `0 ms` (`VirtualClock`) | Deterministic 16-bit PCM / 32-bit float RIFF WAVE renderer |
 
+## No audio device
+
+A `nil` from `Start` does not mean that anything can be heard. With no audio library to load, as in most containers, `output/miniaudio` falls back to miniaudio's null backend and starts all the same:
+
+| Machine | `Start` returns | `HasDevice()` | `Stats().Backend` |
+| --- | --- | --- | --- |
+| Has an audio device | `nil` | `true` | its name, such as `Core Audio` or `ALSA` |
+| Linux with no audio library installed | `nil` | `false` | `Null` |
+| Linux with the ALSA library but no device | `ErrDeviceInitFailed` | `false` | empty |
+| Any, with `Options{NullBackend: true}` | `nil` | `false` | `Null` |
+| Built without cgo | `ErrUnsupportedPlatform` | `false` | empty |
+
+On the null backend a timer drives the clock and calls `Render`, so meters and visuals keep moving while nothing is heard. Show the difference: a status line that says audio is on because `Start` returned `nil` is wrong there.
+
+```go
+status := "audio: on"
+if err := out.Start(r, output.Config{}); err != nil {
+	status = "audio: unavailable (" + err.Error() + ")"
+} else if !out.HasDevice() {
+	status = "audio: no device, running silently"
+}
+```
+
+After an error the clock does not run. To keep it running on a machine with no device, start `miniaudio.NewWithOptions(miniaudio.Options{NullBackend: true})` instead. `output/offline` is a device-free output that you step yourself, and needs no cgo.
+
 ## Browser TypeScript ESM (`web/` · `npm install @nimbleterminal/ntaudio`)
 
 For standalone web apps, `@nimbleterminal/ntaudio` (`web/src/index.ts`, published to npmjs.com and mirrored on GitHub Packages) hosts `cmd/ntaudio-wasm` in a dedicated Web Worker with bundled WASM/worklet runtime files, OPFS/Cache-API asset caching, and automatic `SharedArrayBuffer` / `MessagePort` negotiation:

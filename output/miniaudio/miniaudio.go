@@ -78,8 +78,25 @@ func (o *Output) SampleRate() int {
 	return o.devRate
 }
 
+// HasDevice reports whether the output is playing through an audio device.
+//
+// Start can return nil on a machine with no audio device: with no audio library
+// to load, miniaudio falls back to its null backend, which runs the sample Clock
+// from a timer and plays nothing. Call HasDevice after Start before telling the
+// user that sound is on.
+//
+// It is false on the null backend, whether fallen back to or asked for with
+// Options.NullBackend, before Start, after Stop, and while a lost device is
+// being reopened.
+func (o *Output) HasDevice() bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.started && !o.handle.IsNull()
+}
+
 // Start opens the miniaudio playback device, pre-fills the render-ahead ring
-// (unless Config.Direct is set), and starts playback.
+// (unless Config.Direct is set), and starts playback. It can succeed without an
+// audio device, playing nothing: see HasDevice.
 func (o *Output) Start(r output.Renderer, cfg output.Config) error {
 	if r == nil {
 		return ErrNilRenderer

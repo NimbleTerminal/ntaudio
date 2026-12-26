@@ -117,7 +117,12 @@ if err := out.Start(sr, output.Config{
 	log.Fatal(err)
 }
 defer out.Stop()
+if !out.HasDevice() {
+	fmt.Println("no audio device: running silently")
+}
 ```
+
+`Start` can return `nil` on a machine with no audio device, such as a container: the clock runs and the renderer is called, but nothing is heard. Check `HasDevice()` before telling the user that sound is on. See [No audio device](../surfaces/#no-audio-device).
 
 Or try the interactive CLI and `BoobaTerminal` demos right away:
 

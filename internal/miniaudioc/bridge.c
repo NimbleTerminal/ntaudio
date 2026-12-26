@@ -271,6 +271,10 @@ const char *ntaudio_ma_backend_name(ntaudio_ma_handle *h) {
     return h ? h->backend_name : "";
 }
 
+int ntaudio_ma_is_null(ntaudio_ma_handle *h) {
+    return !h || h->ctx.backend == ma_backend_null;
+}
+
 uint32_t ntaudio_ma_sample_rate(ntaudio_ma_handle *h) {
     return h ? h->sample_rate : 0;
 }

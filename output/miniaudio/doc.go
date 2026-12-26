@@ -16,6 +16,15 @@
 //     live-keyboard latency, at the cost of audio dropouts if Go GC mark-assist
 //     or STW stalls all runtime Ps longer than one callback period.
 //
+// No Audio Device:
+//   - With no audio library to load, as in most containers, Start succeeds on
+//     miniaudio's null backend: the Clock advances, Render is called, and nothing
+//     is heard. Output.HasDevice tells this apart from a device that plays.
+//   - On Linux with the ALSA library but no device, Start returns
+//     ErrDeviceInitFailed.
+//   - A build without cgo has no backend at all, and Start returns
+//     ErrUnsupportedPlatform.
+//
 // Windows C Toolchain Setup:
 //   - Requires CGO_ENABLED=1 and a C11 compiler supporting <stdatomic.h>:
 //     1. Zig CC (recommended cross/native): CC="zig cc -target x86_64-windows-gnu"
@@ -53,6 +62,8 @@ type Options struct {
 
 // Stats reports runtime telemetry for a desktop Output session.
 type Stats struct {
+	// Backend is miniaudio's name for the backend that opened, such as
+	// "Core Audio" or "ALSA". "Null" plays nothing: see Output.HasDevice.
 	Backend             string
 	DeviceSampleRate    int
 	EngineSampleRate    int
