@@ -7,6 +7,13 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: 'Runner for the macOS job (nomac, macos-latest, ...). Empty: the MACOS_RUNNER variable, else macos-latest'
+        required: false
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -15,6 +22,7 @@ jobs:
   linux:
     name: Linux (Go, Race, WASM/Worklet, Demos)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -36,9 +44,21 @@ jobs:
       - name: Run CI gate
         run: task ci
 
+  # What can differ on macOS: Core Audio, the race detector and the Apple builds.
+  # Macs are scarce and can be billed by the minute, so this waits for Linux: a
+  # commit that is broken everywhere never queues for one.
+  #
+  # Which Macs is a setting, not an edit: the repository variable MACOS_RUNNER
+  # names the runner (nomac, say), and with none set it is GitHub's own. To try
+  # a runner first, start this workflow by hand with its name.
+  #
+  # Never use the variable in a job with a secret or a token that can write.
+  # Those stay on GitHub's runners, as the release workflows do.
   macos:
     name: macOS (CoreAudio, Apple Bridges, iOS Sample, Swift)
-    runs-on: macos-latest
+    needs: linux
+    runs-on: ${{ inputs.runner || vars.MACOS_RUNNER || 'macos-latest' }}
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
 
@@ -49,21 +69,15 @@ jobs:
             go.sum
             examples/demos/go.sum
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24'
-
       - uses: go-task/setup-task@v1
         with:
           version: 3.x
 
-      - name: Run Go, WASM, and Demos verification
+      - name: Run Go and Demos verification
         run: |
-          task fmt-check
           task vet
           task test
           task test-race
-          task test-wasm
           task test-demos
 
       - name: Build Apple XCFramework, iOS Sample, and Swift tests
