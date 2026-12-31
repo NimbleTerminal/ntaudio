@@ -8,6 +8,11 @@ All notable changes to `nimbleterminal.dev/ntaudio` are documented in this file.
 
 - **`output/miniaudio` `Output.HasDevice()`**: Reports whether playback reaches an audio device. With no audio library to load, as in most containers, `Start` returns `nil` after miniaudio falls back to its null backend and plays nothing, so programs could not tell that sound was off without comparing `Stats().Backend` with `"Null"`. The new guide section "No audio device" covers it.
 
+### Changed
+
+- **Go 1.27**: Requires Go 1.27 or later, up from 1.26.
+- **Dependencies**: Requires `nimbleterminal.dev/ntmediabox/pkg/mediabox` v0.8.0, up from v0.3.0. `examples/demos` uses Bubble Tea v2.4.2, Lip Gloss v2.1.2, Booba v0.16.0, `ntpicture` v0.4.0, and `ntnodegraph` v0.2.2.
+
 ### Fixed
 
 - **`examples/demos` backend label**: The native demos no longer show `miniaudio (ring)` when there is no audio device.

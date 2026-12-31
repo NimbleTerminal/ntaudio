@@ -25,7 +25,7 @@ Sequence Standard MIDI Files or live MIDI/OSC input, synthesize polyphonic Sound
 go get nimbleterminal.dev/ntaudio@latest
 ```
 
-Requires Go 1.26 or later. Core synthesis, sequencing, spatial mixing, PCM resampling, scene coordination, and OSC build anywhere with `CGO_ENABLED=0`.
+Requires Go 1.27 or later. Core synthesis, sequencing, spatial mixing, PCM resampling, scene coordination, and OSC build anywhere with `CGO_ENABLED=0`.
 
 ```go
 font, _ := sf2.ParseSoundFont(rawSF2)

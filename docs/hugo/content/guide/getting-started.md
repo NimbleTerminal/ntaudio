@@ -7,7 +7,7 @@ weight: 10
 
 ## Install
 
-`ntaudio` is a Go module (`nimbleterminal.dev/ntaudio`) targeting Go 1.26 or later. All core synthesis, sequencing, spatial mixing, PCM resampling, and OSC packages are pure Go and compile anywhere with `CGO_ENABLED=0` (including `GOOS=js GOARCH=wasm`).
+`ntaudio` is a Go module (`nimbleterminal.dev/ntaudio`) targeting Go 1.27 or later. All core synthesis, sequencing, spatial mixing, PCM resampling, and OSC packages are pure Go and compile anywhere with `CGO_ENABLED=0` (including `GOOS=js GOARCH=wasm`).
 
 ```sh
 go get nimbleterminal.dev/ntaudio@latest
