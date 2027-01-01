@@ -6,8 +6,8 @@ import Foundation
 import PackageDescription
 
 // Updated before tagging a release via `task prepare-apple-release VERSION=vX.Y.Z`:
-let releaseTag = "v0.2.0"
-let releaseChecksum = "61e4711896b64fe0702faf818ae645ac544fe58efb740bad70aea292af046717"
+let releaseTag = "v0.3.0"
+let releaseChecksum = "f4867f26517e44c64e18bfa5bc7c4b24108ff8e783e533b6759fc8e082c110f3"
 
 let packageRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent().path
 let env = ProcessInfo.processInfo.environment
