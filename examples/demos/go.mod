@@ -7,7 +7,7 @@ require (
 	charm.land/bubbletea/v2 v2.4.2
 	charm.land/lipgloss/v2 v2.1.2
 	gitlab.com/gomidi/midi/v2 v2.3.24
-	nimbleterminal.dev/booba v0.16.0
+	nimbleterminal.dev/booba v0.16.1
 	nimbleterminal.dev/ntaudio v0.0.0
 	nimbleterminal.dev/ntnodegraph v0.2.2
 	nimbleterminal.dev/ntpicture v0.4.0
