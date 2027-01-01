@@ -39,7 +39,6 @@ jobs:
   cli:
     name: Build CLI (${{ matrix.os }}/${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
-    # The macOS build has the signing secrets, so this job can't write.
     permissions:
       contents: read
     strategy:
@@ -82,6 +81,10 @@ jobs:
           mkdir -p "release-out/${STAGE}"
           CGO_ENABLED=1 go build -mod=readonly -trimpath -ldflags="-s -w" \
             -o "release-out/${STAGE}/ntaudio${{ matrix.ext }}" ./cmd/ntaudio
+          if [[ "${{ matrix.os }}" == "darwin" ]]; then
+            # For the sign job: quill cannot replace the signature that Apple's linker adds.
+            codesign --remove-signature "release-out/${STAGE}/ntaudio"
+          fi
           cp LICENSE THIRD_PARTY_NOTICES.md README.md "release-out/${STAGE}/"
           if [[ "${{ matrix.os }}" == "windows" ]]; then
             (cd release-out && 7z a -tzip "${STAGE}.zip" "${STAGE}")
@@ -90,9 +93,39 @@ jobs:
           fi
           rm -rf "release-out/${STAGE}"
 
-      # A failure here stops the release: we do not publish unsigned programs.
-      - name: Sign and notarize the macOS CLI
-        if: matrix.os == 'darwin'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.os == 'darwin' && 'unsigned' || 'cli' }}-${{ matrix.os }}-${{ matrix.arch }}
+          path: release-out/*
+
+  # The only job with the signing secrets. It can't write, and it runs on Linux, so
+  # it never waits for a Mac. A failure stops the release: we do not publish
+  # unsigned programs.
+  sign:
+    name: Sign and notarize the macOS CLI
+    needs: cli
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    outputs:
+      sums: ${{ steps.sums.outputs.sums }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: unsigned-darwin-arm64
+          path: release-out
+
+      - name: Sign and notarize
         env:
           MACOS_SIGN_P12: ${{ secrets.MACOS_SIGN_P12 }}
           MACOS_SIGN_PASSWORD: ${{ secrets.MACOS_SIGN_PASSWORD }}
@@ -101,10 +134,39 @@ jobs:
           MACOS_NOTARY_ISSUER_ID: ${{ secrets.MACOS_NOTARY_ISSUER_ID }}
         run: scripts/sign-macos.sh release-out/*.tar.gz
 
+      # So that the publish job can tell that it holds this archive and no other.
+      - name: Record the checksum
+        id: sums
+        working-directory: release-out
+        run: |
+          { echo 'sums<<END'; sha256sum ./*.tar.gz; echo END; } >> "$GITHUB_OUTPUT"
+
       - uses: actions/upload-artifact@v4
         with:
-          name: cli-${{ matrix.os }}-${{ matrix.arch }}
+          name: cli-darwin-arm64
           path: release-out/*
+
+  # No secrets and no write token here, so this may run on the Mac that the
+  # variable MACOS_RUNNER names.
+  verify:
+    name: Verify the macOS CLI
+    needs: sign
+    runs-on: ${{ vars.MACOS_RUNNER || 'macos-latest' }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: cli-darwin-arm64
+          path: release-out
+
+      - name: Ask macOS about the signed program
+        run: scripts/verify-macos.sh release-out/*.tar.gz
 
   web:
     name: Build npm tarball & Web Worker WASM bundle
@@ -169,15 +231,28 @@ jobs:
 
   publish:
     name: Fetch CI XCFramework, attest & publish immutable GitHub Release
-    needs: [cli, web]
+    needs: [cli, sign, verify, web]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
+      # Not the unsigned-* artifact, whose archive has the signed one's name.
       - uses: actions/download-artifact@v4
         with:
+          pattern: cli-*
           path: release
           merge-multiple: true
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-wasm
+          path: release
+
+      - name: Check that the macOS archive is the one from the sign job
+        working-directory: release
+        env:
+          SUMS: ${{ needs.sign.outputs.sums }}
+        run: printf '%s\n' "$SUMS" | sha256sum --strict -c -
 
       - name: Verify Package.swift checksum & download CI-built XCFramework
         env:

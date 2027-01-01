@@ -5,8 +5,10 @@
 # Sign and notarize the macOS programs inside release archives, in place.
 # Usage: scripts/sign-macos.sh ARCHIVE.tar.gz...
 #
-# Needs macOS, Go and the MACOS_* release secrets, in the form GoReleaser takes
-# them. Any failure stops the release: we do not publish unsigned programs.
+# Runs on Linux too. Needs Go, the MACOS_* release secrets in the form GoReleaser
+# takes them, and programs without the signature that Apple's linker adds, which
+# quill cannot replace. Any failure stops the release: we do not publish unsigned
+# programs. scripts/verify-macos.sh then asks macOS about the result.
 set -eu
 
 export QUILL_SIGN_P12="${MACOS_SIGN_P12:?is not set}"
@@ -29,19 +31,9 @@ for archive in "$@"; do
     find "$work/files" -type f -perm -u+x >"$work/list"
     signed=0
     while IFS= read -r program; do
-        case $(file -b "$program") in Mach-O*) ;; *) continue ;; esac
-        # quill cannot replace the signature that Apple's linker adds.
-        codesign --remove-signature "$program"
+        # The first bytes of a 64-bit macOS program.
+        [ "$(od -An -tx1 -N4 "$program" | tr -d ' \n')" = cffaedfe ] || continue
         "$work/quill" sign-and-notarize --entitlements scripts/macos.entitlements "$program" </dev/null
-        # Ask macOS itself, not only the tool that signed it. Apple can take a
-        # moment to answer for a program that it has just accepted.
-        codesign --verify --strict "$program"
-        try=1
-        until codesign --verify --check-notarization -R=notarized "$program"; do
-            [ "$try" -lt 6 ] || exit 1
-            try=$((try + 1))
-            sleep 10
-        done
         signed=$((signed + 1))
     done <"$work/list"
     if [ "$signed" -eq 0 ]; then
