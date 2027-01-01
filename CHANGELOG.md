@@ -11,6 +11,7 @@ All notable changes to `nimbleterminal.dev/ntaudio` are documented in this file.
 ### Changed
 
 - **Go 1.27**: Requires Go 1.27 or later, up from 1.26.
+- **Signed macOS CLI**: The `ntaudio` program for macOS in the release archives is now signed and notarized. A release stops if signing fails.
 - **Dependencies**: Requires `nimbleterminal.dev/ntmediabox/pkg/mediabox` v0.8.0, up from v0.3.0. `examples/demos` uses Bubble Tea v2.4.2, Lip Gloss v2.1.2, Booba v0.16.1, `ntpicture` v0.4.0, and `ntnodegraph` v0.3.0.
 
 ### Fixed

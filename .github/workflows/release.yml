@@ -39,6 +39,9 @@ jobs:
   cli:
     name: Build CLI (${{ matrix.os }}/${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
+    # The macOS build has the signing secrets, so this job can't write.
+    permissions:
+      contents: read
     strategy:
       fail-fast: true
       matrix:
@@ -86,6 +89,17 @@ jobs:
             tar -C release-out -czf "release-out/${STAGE}.tar.gz" "${STAGE}"
           fi
           rm -rf "release-out/${STAGE}"
+
+      # A failure here stops the release: we do not publish unsigned programs.
+      - name: Sign and notarize the macOS CLI
+        if: matrix.os == 'darwin'
+        env:
+          MACOS_SIGN_P12: ${{ secrets.MACOS_SIGN_P12 }}
+          MACOS_SIGN_PASSWORD: ${{ secrets.MACOS_SIGN_PASSWORD }}
+          MACOS_NOTARY_KEY: ${{ secrets.MACOS_NOTARY_KEY }}
+          MACOS_NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
+          MACOS_NOTARY_ISSUER_ID: ${{ secrets.MACOS_NOTARY_ISSUER_ID }}
+        run: scripts/sign-macos.sh release-out/*.tar.gz
 
       - uses: actions/upload-artifact@v4
         with:
